@@ -532,8 +532,8 @@ class ModelsScreenState extends State<ModelsScreen> {
                                             ],
                                           ],
                                         ),
-                                        onTap: () {
-                                          Navigator.of(context).push(
+                                        onTap: () async {
+                                          await Navigator.of(context).push(
                                             MaterialPageRoute(
                                               builder: (_) =>
                                                   TrainingResultsScreen(
@@ -542,6 +542,9 @@ class ModelsScreenState extends State<ModelsScreen> {
                                               ),
                                             ),
                                           );
+                                          if (mounted) {
+                                            refreshModels();
+                                          }
                                         },
                                         trailing: isDownloading
                                             ? SizedBox(

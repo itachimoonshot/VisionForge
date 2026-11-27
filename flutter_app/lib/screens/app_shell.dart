@@ -43,6 +43,7 @@ class _AppShellState extends State<AppShell> {
 
   void _selectTab(int i) {
     final leavingDetect = _index == 1 && i != 1;
+    ScaffoldMessenger.of(context).clearSnackBars();
     setState(() => _index = i);
 
     if (i == 1) {

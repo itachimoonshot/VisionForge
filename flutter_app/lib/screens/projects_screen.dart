@@ -68,59 +68,17 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
   }
 
   Future<void> _editProject(Project project) async {
-    final formKey = GlobalKey<FormState>();
-    final nameController = TextEditingController(text: project.name);
-    final descController = TextEditingController(text: project.description ?? '');
-
-    final saved = await showDialog<bool>(
+    final result = await showDialog<(String, String)>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Edit Project'),
-        content: SingleChildScrollView(
-          child: Form(
-            key: formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextFormField(
-                  controller: nameController,
-                  decoration: const InputDecoration(labelText: 'Project Name'),
-                  validator: (v) =>
-                      (v == null || v.trim().isEmpty) ? 'Enter a project name' : null,
-                ),
-                const SizedBox(height: 12),
-                TextFormField(
-                  controller: descController,
-                  decoration: const InputDecoration(labelText: 'Description'),
-                  maxLines: 3,
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (formKey.currentState!.validate()) {
-                Navigator.of(ctx).pop(true);
-              }
-            },
-            child: const Text('Save'),
-          ),
-        ],
+      builder: (_) => _EditProjectDialog(
+        initialName: project.name,
+        initialDescription: project.description ?? '',
       ),
     );
 
-    final newName = nameController.text.trim();
-    final newDesc = descController.text.trim();
-    nameController.dispose();
-    descController.dispose();
-
-    if (saved != true || newName.isEmpty || !mounted) return;
+    if (result == null || !mounted) return;
+    final (newName, newDesc) = result;
+    if (newName.isEmpty) return;
 
     try {
       final token = Provider.of<AuthProvider>(context, listen: false).accessToken;
@@ -362,6 +320,85 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
         icon: const Icon(Icons.add),
         label: const Text('New Project'),
       ),
+    );
+  }
+}
+
+class _EditProjectDialog extends StatefulWidget {
+  final String initialName;
+  final String initialDescription;
+
+  const _EditProjectDialog({
+    required this.initialName,
+    required this.initialDescription,
+  });
+
+  @override
+  State<_EditProjectDialog> createState() => _EditProjectDialogState();
+}
+
+class _EditProjectDialogState extends State<_EditProjectDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _nameController;
+  late final TextEditingController _descController;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.initialName);
+    _descController = TextEditingController(text: widget.initialDescription);
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _descController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Edit Project'),
+      content: SingleChildScrollView(
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: _nameController,
+                decoration: const InputDecoration(labelText: 'Project Name'),
+                validator: (v) =>
+                    (v == null || v.trim().isEmpty) ? 'Enter a project name' : null,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _descController,
+                decoration: const InputDecoration(labelText: 'Description'),
+                maxLines: 3,
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (_formKey.currentState!.validate()) {
+              Navigator.of(context).pop((
+                _nameController.text.trim(),
+                _descController.text.trim(),
+              ));
+            }
+          },
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }

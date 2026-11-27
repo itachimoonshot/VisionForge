@@ -36,6 +36,18 @@ class DetectionScreenState extends State<DetectionScreen>
   int _fps = 0;
   DateTime? _lastFrameTime;
 
+  @visibleForTesting
+  double get confidenceThreshold => _confidenceThreshold;
+
+  @visibleForTesting
+  bool get highQualityCamera => _highQualityCamera;
+
+  @visibleForTesting
+  String? get activeModelPath => _activeModelPath;
+
+  @visibleForTesting
+  String? get activeModelName => _activeModelName;
+
   // YOLO service
   YoloService? _yoloService;
   String? _activeModelPath;
@@ -95,6 +107,7 @@ class DetectionScreenState extends State<DetectionScreen>
         _cameraController!.resolutionPreset != targetPreset;
 
     if (_isInitialized && path == _activeModelPath && !presetChanged) {
+      setState(() {});
       _startStream();
       return;
     }

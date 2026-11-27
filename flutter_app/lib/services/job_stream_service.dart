@@ -87,9 +87,19 @@ class JobProgressEvent {
 
 /// SSE client for job progress streaming.
 class JobStreamService {
-  final http.Client _client;
+  /// Optional factory used in widget/integration tests to inject a mock
+  /// streaming [http.Client] into screens that construct [JobStreamService].
+  static http.Client Function()? clientFactoryForTesting;
 
-  JobStreamService({http.Client? client}) : _client = client ?? http.Client();
+  final http.Client _client;
+  final bool _ownsClient;
+
+  JobStreamService({http.Client? client})
+      : _client = client ??
+            (clientFactoryForTesting != null
+                ? clientFactoryForTesting!()
+                : http.Client()),
+        _ownsClient = client == null && clientFactoryForTesting == null;
 
   String jobStreamUrl(String jobId) =>
       '${ApiConfig.baseUrl}${ApiConfig.jobs}/$jobId/stream';
@@ -171,6 +181,8 @@ class JobStreamService {
   }
 
   void dispose() {
-    _client.close();
+    if (_ownsClient) {
+      _client.close();
+    }
   }
 }

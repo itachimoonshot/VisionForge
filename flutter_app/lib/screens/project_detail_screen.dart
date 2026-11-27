@@ -31,12 +31,14 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
   Map<String, int> _objectToClass = {};
   List<Map<String, dynamic>> _features = [];
   List<String> _previews = [];
+  bool _previewsUseDatasetFallback = false;
   String? _previewJobId;
   bool _loading = true;
   String? _error;
 
   Timer? _fallbackPoll;
   final Map<String, StreamSubscription<JobProgressEvent>> _sseSubs = {};
+  final Map<String, Timer> _sseRetryTimers = {};
   final Set<String> _sseFailed = {};
 
   // Adjustable job settings (defaults tuned for real runs).
@@ -57,6 +59,10 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
   @override
   void dispose() {
     _fallbackPoll?.cancel();
+    for (final timer in _sseRetryTimers.values) {
+      timer.cancel();
+    }
+    _sseRetryTimers.clear();
     for (final sub in _sseSubs.values) {
       sub.cancel();
     }
@@ -115,6 +121,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
       }
 
       var previews = _previews;
+      var previewsUseDatasetFallback = _previewsUseDatasetFallback;
       var previewJob = _previewJobId;
       var classes = _classNames;
       var objToClass = _objectToClass;
@@ -133,11 +140,26 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
         }
       }
 
-      if (latestRender != null && latestRender['id'] != _previewJobId) {
+      if (latestRender != null &&
+          (latestRender['id'] != _previewJobId || _previews.isEmpty)) {
         previewJob = latestRender['id'].toString();
+        previewsUseDatasetFallback = false;
         try {
           previews = await _api.getJobPreviews(token, previewJob);
-        } catch (_) {}
+        } catch (_) {
+          previews = [];
+        }
+        if (previews.isEmpty) {
+          try {
+            final info = await _api.getDatasetInfo(token, previewJob);
+            final count = (info?['images_generated'] as num?)?.toInt() ?? 0;
+            if (count > 0) {
+              final capped = count > 8 ? 8 : count;
+              previews = List.generate(capped, (i) => 'frame_${i + 1}.png');
+              previewsUseDatasetFallback = true;
+            }
+          } catch (_) {}
+        }
         if (classes.isEmpty) {
           final m = latestRender['metrics_json'];
           if (m is Map && m['class_names'] is List) {
@@ -161,6 +183,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
       setState(() {
         _jobs = jobList;
         _previews = previews;
+        _previewsUseDatasetFallback = previewsUseDatasetFallback;
         _previewJobId = previewJob;
         _classNames = classes;
         _objectToClass = objToClass;
@@ -191,6 +214,14 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
         _sseSubs.keys.where((id) => !activeIds.contains(id)).toList();
     for (final id in staleIds) {
       _sseSubs.remove(id)?.cancel();
+      _sseRetryTimers.remove(id)?.cancel();
+      _sseFailed.remove(id);
+    }
+
+    final staleTimers =
+        _sseRetryTimers.keys.where((id) => !activeIds.contains(id)).toList();
+    for (final id in staleTimers) {
+      _sseRetryTimers.remove(id)?.cancel();
       _sseFailed.remove(id);
     }
 
@@ -211,9 +242,12 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
           await Provider.of<AuthProvider>(context, listen: false)
               .refreshAccessToken();
         }
+        if (!mounted) return;
         _sseFailed.add(jobId);
         _updateFallbackPolling();
-        Future.delayed(const Duration(seconds: 3), () {
+        _sseRetryTimers.remove(jobId)?.cancel();
+        _sseRetryTimers[jobId] = Timer(const Duration(seconds: 3), () {
+          _sseRetryTimers.remove(jobId);
           if (!mounted || !_sseFailed.contains(jobId)) return;
           final freshToken = _currentToken;
           if (freshToken == null) return;
@@ -257,6 +291,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
 
     if (JobProgressEvent.isTerminalStatus(event.status)) {
       _sseSubs.remove(event.id)?.cancel();
+      _sseRetryTimers.remove(event.id)?.cancel();
       _sseFailed.remove(event.id);
       _updateFallbackPolling();
       _refresh(silent: true);
@@ -361,71 +396,20 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
       }
     }
 
-    final namesController = TextEditingController(
-      text: _classNames.join(', '),
-    );
     final mappingLines = entries
         .map((e) => '${e.key}: ${e.value}')
         .join('\n');
-    final mapController = TextEditingController(text: mappingLines);
 
-    final saved = await showDialog<bool>(
+    final result = await showDialog<(String, String)>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Edit Class Map'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Comma-separated class names (index 0, 1, 2…):',
-                style: Theme.of(ctx).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 6),
-              TextField(
-                controller: namesController,
-                decoration: const InputDecoration(
-                  labelText: 'Class Names',
-                  hintText: 'housing, shaft, bolt',
-                ),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                'Object-to-class index mapping (one per line: object_name: index):',
-                style: Theme.of(ctx).textTheme.bodySmall,
-              ),
-              const SizedBox(height: 6),
-              TextField(
-                controller: mapController,
-                maxLines: 6,
-                decoration: const InputDecoration(
-                  labelText: 'Object Mapping',
-                  hintText: 'gear_housing: 0\nshaft: 1',
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Save'),
-          ),
-        ],
+      builder: (_) => _EditClassMapDialog(
+        initialNames: _classNames.join(', '),
+        initialMapping: mappingLines,
       ),
     );
 
-    final rawNames = namesController.text;
-    final rawMap = mapController.text;
-    namesController.dispose();
-    mapController.dispose();
-
-    if (saved != true || !mounted) return;
+    if (result == null || !mounted) return;
+    final (rawNames, rawMap) = result;
 
     final parsedNames = rawNames
         .split(',')
@@ -479,59 +463,17 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
   }
 
   Future<void> _editProjectMetadata() async {
-    final formKey = GlobalKey<FormState>();
-    final nameCtrl = TextEditingController(text: _project.name);
-    final descCtrl = TextEditingController(text: _project.description ?? '');
-
-    final saved = await showDialog<bool>(
+    final result = await showDialog<(String, String)>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Edit Project'),
-        content: SingleChildScrollView(
-          child: Form(
-            key: formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextFormField(
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(labelText: 'Project Name'),
-                  validator: (v) =>
-                      (v == null || v.trim().isEmpty) ? 'Enter a project name' : null,
-                ),
-                const SizedBox(height: 12),
-                TextFormField(
-                  controller: descCtrl,
-                  decoration: const InputDecoration(labelText: 'Description'),
-                  maxLines: 3,
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (formKey.currentState!.validate()) {
-                Navigator.pop(ctx, true);
-              }
-            },
-            child: const Text('Save'),
-          ),
-        ],
+      builder: (_) => _EditProjectMetadataDialog(
+        initialName: _project.name,
+        initialDescription: _project.description ?? '',
       ),
     );
 
-    final newName = nameCtrl.text.trim();
-    final newDesc = descCtrl.text.trim();
-    nameCtrl.dispose();
-    descCtrl.dispose();
-
-    if (saved != true || newName.isEmpty || !mounted) return;
+    if (result == null || !mounted) return;
+    final (newName, newDesc) = result;
+    if (newName.isEmpty) return;
 
     try {
       final updated = await _api.updateProject(
@@ -589,6 +531,13 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
     }
   }
 
+  String _previewUrlFor(int index) {
+    if (_previewsUseDatasetFallback) {
+      return _api.datasetPreviewUrl(_previewJobId!, imageIndex: index);
+    }
+    return _api.jobPreviewUrl(_previewJobId!, _previews[index]);
+  }
+
   void _openPreviewViewer(int initialIndex) {
     final token = _currentToken;
     if (token == null || _previewJobId == null) return;
@@ -596,9 +545,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
     showDialog(
       context: context,
       builder: (ctx) => _PreviewGalleryDialog(
-        urls: _previews
-            .map((f) => _api.jobPreviewUrl(_previewJobId!, f))
-            .toList(),
+        urls: List.generate(_previews.length, _previewUrlFor),
         titles: _previews,
         initialIndex: initialIndex,
         headers: {'Authorization': 'Bearer $token'},
@@ -1024,7 +971,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
         itemCount: _previews.length,
         separatorBuilder: (_, _) => const SizedBox(width: AppTheme.s2),
         itemBuilder: (_, i) {
-          final url = _api.jobPreviewUrl(_previewJobId!, _previews[i]);
+          final url = _previewUrlFor(i);
           return InkWell(
             onTap: () => _openPreviewViewer(i),
             borderRadius: BorderRadius.circular(AppTheme.s2),
@@ -1258,6 +1205,171 @@ class _PreviewGalleryDialogState extends State<_PreviewGalleryDialog> {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _EditClassMapDialog extends StatefulWidget {
+  final String initialNames;
+  final String initialMapping;
+
+  const _EditClassMapDialog({
+    required this.initialNames,
+    required this.initialMapping,
+  });
+
+  @override
+  State<_EditClassMapDialog> createState() => _EditClassMapDialogState();
+}
+
+class _EditClassMapDialogState extends State<_EditClassMapDialog> {
+  late final TextEditingController _namesController;
+  late final TextEditingController _mapController;
+
+  @override
+  void initState() {
+    super.initState();
+    _namesController = TextEditingController(text: widget.initialNames);
+    _mapController = TextEditingController(text: widget.initialMapping);
+  }
+
+  @override
+  void dispose() {
+    _namesController.dispose();
+    _mapController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Edit Class Map'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Comma-separated class names (index 0, 1, 2…):',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 6),
+            TextField(
+              controller: _namesController,
+              decoration: const InputDecoration(
+                labelText: 'Class Names',
+                hintText: 'housing, shaft, bolt',
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'Object-to-class index mapping (one per line: object_name: index):',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 6),
+            TextField(
+              controller: _mapController,
+              maxLines: 6,
+              decoration: const InputDecoration(
+                labelText: 'Object Mapping',
+                hintText: 'gear_housing: 0\nshaft: 1',
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () =>
+              Navigator.pop(context, (_namesController.text, _mapController.text)),
+          child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+class _EditProjectMetadataDialog extends StatefulWidget {
+  final String initialName;
+  final String initialDescription;
+
+  const _EditProjectMetadataDialog({
+    required this.initialName,
+    required this.initialDescription,
+  });
+
+  @override
+  State<_EditProjectMetadataDialog> createState() =>
+      _EditProjectMetadataDialogState();
+}
+
+class _EditProjectMetadataDialogState
+    extends State<_EditProjectMetadataDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _descCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.initialName);
+    _descCtrl = TextEditingController(text: widget.initialDescription);
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _descCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Edit Project'),
+      content: SingleChildScrollView(
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: _nameCtrl,
+                decoration: const InputDecoration(labelText: 'Project Name'),
+                validator: (v) =>
+                    (v == null || v.trim().isEmpty) ? 'Enter a project name' : null,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _descCtrl,
+                decoration: const InputDecoration(labelText: 'Description'),
+                maxLines: 3,
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (_formKey.currentState!.validate()) {
+              Navigator.pop(context, (
+                _nameCtrl.text.trim(),
+                _descCtrl.text.trim(),
+              ));
+            }
+          },
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }

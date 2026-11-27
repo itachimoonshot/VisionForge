@@ -120,6 +120,9 @@ class _LoginScreenState extends State<LoginScreen> {
 
     if (success) {
       await _saveEmail();
+      if (mounted) {
+        ScaffoldMessenger.of(context).clearSnackBars();
+      }
       // Do NOT Navigator.pushReplacement here: AppInitializer's
       // Consumer<AuthProvider> reactively switches to AppShell on login
       // and back to LoginScreen on logout.

@@ -82,6 +82,7 @@ class ApiConfig {
   static const String projects = '$apiPrefix/projects';
   static const String projectsUpload = '$apiPrefix/projects/upload';
   static const String jobs = '$apiPrefix/jobs';
+  static const String datasets = '$apiPrefix/datasets';
   static const String models = '$apiPrefix/models';
   static const String health = '/health';
 

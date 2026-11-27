@@ -760,6 +760,43 @@ class ApiService {
   String jobPreviewUrl(String jobId, String filename) =>
       '${ApiConfig.baseUrl}${ApiConfig.jobs}/$jobId/previews/$filename';
 
+  /// Check backend health endpoint (`GET /health`).
+  Future<http.Response> checkHealth([String? baseUrl]) {
+    final target = baseUrl ?? ApiConfig.baseUrl;
+    final uri = Uri.parse('$target${ApiConfig.health}');
+    return _runHttp(() => _client.get(uri));
+  }
+
+  /// Get dataset metadata & image count (`GET /api/v1/datasets/{job_id}/info`).
+  /// Returns `null` on 404.
+  Future<Map<String, dynamic>?> getDatasetInfo(
+    String? token,
+    String jobId,
+  ) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.datasets}/$jobId/info'),
+        headers: _authJsonHeaders(t),
+      ),
+    );
+    if (response.statusCode == 200) {
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    } else if (response.statusCode == 404) {
+      return null;
+    }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to load dataset info',
+    );
+  }
+
+  /// Full URL for a rendered dataset preview image (`GET /api/v1/datasets/{job_id}/preview`).
+  String datasetPreviewUrl(String jobId, {int imageIndex = 0}) =>
+      '${ApiConfig.baseUrl}${ApiConfig.datasets}/$jobId/preview?image_index=$imageIndex';
+
   /// Cancel an active job (`DELETE /api/v1/jobs/{id}`).
   Future<void> cancelJob(String? token, String jobId) async {
     final response = await _sendAuthorized(

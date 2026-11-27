@@ -25,6 +25,7 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
   Timer? _fallbackPollTimer;
   final Map<String, StreamSubscription<JobProgressEvent>> _sseSubscriptions =
       {};
+  final Map<String, Timer> _sseRetryTimers = {};
   final Set<String> _sseFailedJobs = {};
 
   @override
@@ -36,6 +37,10 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
   @override
   void dispose() {
     _fallbackPollTimer?.cancel();
+    for (final timer in _sseRetryTimers.values) {
+      timer.cancel();
+    }
+    _sseRetryTimers.clear();
     _cancelAllSseStreams();
     _jobStreamService.dispose();
     super.dispose();
@@ -98,6 +103,15 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
         .toList();
     for (final id in staleIds) {
       _sseSubscriptions.remove(id)?.cancel();
+      _sseRetryTimers.remove(id)?.cancel();
+      _sseFailedJobs.remove(id);
+    }
+
+    final staleTimers = _sseRetryTimers.keys
+        .where((id) => !activeJobIds.contains(id))
+        .toList();
+    for (final id in staleTimers) {
+      _sseRetryTimers.remove(id)?.cancel();
       _sseFailedJobs.remove(id);
     }
 
@@ -163,10 +177,13 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
       await Provider.of<AuthProvider>(context, listen: false)
           .refreshAccessToken();
     }
+    if (!mounted) return;
     _sseFailedJobs.add(jobId);
     _updateFallbackPolling();
 
-    Future.delayed(const Duration(seconds: 2), () {
+    _sseRetryTimers.remove(jobId)?.cancel();
+    _sseRetryTimers[jobId] = Timer(const Duration(seconds: 2), () {
+      _sseRetryTimers.remove(jobId);
       if (!mounted || !_sseFailedJobs.contains(jobId)) return;
       final authProvider = Provider.of<AuthProvider>(context, listen: false);
       final retryToken = authProvider.accessToken;
