@@ -29,7 +29,13 @@ echo "Stopping containerized backend + worker (postgres/redis stay up)..."
 podman stop yolo_backend yolo_celery_worker yolo_celery_beat 2>/dev/null || true
 docker stop yolo_backend yolo_celery_worker yolo_celery_beat 2>/dev/null || true
 
-export DATABASE_URL="${DATABASE_URL:-postgresql://yolo_user:yolo_dev_pass@localhost:5433/yolo_assembly}"
+if [ -z "${DATABASE_URL:-}" ]; then
+  PG_PORT="5433"
+  if ! (echo >/dev/tcp/127.0.0.1/5433) 2>/dev/null && (echo >/dev/tcp/127.0.0.1/5432) 2>/dev/null; then
+    PG_PORT="5432"
+  fi
+  export DATABASE_URL="postgresql://yolo_user:yolo_dev_pass@localhost:${PG_PORT}/yolo_assembly"
+fi
 export REDIS_URL="${REDIS_URL:-redis://localhost:6379/0}"
 export CELERY_BROKER_URL="${CELERY_BROKER_URL:-redis://localhost:6379/0}"
 export CELERY_RESULT_BACKEND="${CELERY_RESULT_BACKEND:-redis://localhost:6379/1}"

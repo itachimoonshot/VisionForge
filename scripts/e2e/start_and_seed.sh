@@ -25,7 +25,13 @@ echo "Freeing port 8002 (stopping containerized backend/worker)..."
 podman stop yolo_backend yolo_celery_worker yolo_celery_beat >/dev/null 2>&1 || true
 docker stop yolo_backend yolo_celery_worker yolo_celery_beat >/dev/null 2>&1 || true
 
-export DATABASE_URL="${DATABASE_URL:-postgresql://yolo_user:yolo_dev_pass@localhost:5433/yolo_assembly}"
+if [ -z "${DATABASE_URL:-}" ]; then
+  PG_PORT="5433"
+  if ! (echo >/dev/tcp/127.0.0.1/5433) 2>/dev/null && (echo >/dev/tcp/127.0.0.1/5432) 2>/dev/null; then
+    PG_PORT="5432"
+  fi
+  export DATABASE_URL="postgresql://yolo_user:yolo_dev_pass@localhost:${PG_PORT}/yolo_assembly"
+fi
 export REDIS_URL="${REDIS_URL:-redis://localhost:6379/0}"
 export CELERY_BROKER_URL="${CELERY_BROKER_URL:-redis://localhost:6379/0}"
 export CELERY_RESULT_BACKEND="${CELERY_RESULT_BACKEND:-redis://localhost:6379/1}"
@@ -56,8 +62,8 @@ WORKER_PID=$!
 API_PID=$!
 trap 'kill $WORKER_PID $API_PID 2>/dev/null' EXIT
 
-echo "Waiting for API health..."
-until curl -s -m 2 http://localhost:8002/health | grep -q healthy; do sleep 2; done
+echo "Waiting for API readiness (DB + Redis)..."
+until curl -sf -m 2 http://localhost:8002/api/v1/monitoring/ready >/dev/null; do sleep 2; done
 
 echo "Seeding account $ADMIN_EMAIL ..."
 curl -s -X POST http://localhost:8002/api/v1/auth/register \
