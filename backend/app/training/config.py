@@ -3,7 +3,7 @@ YOLO training configuration schemas and constants.
 """
 from typing import Dict, Optional, List
 from enum import Enum
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # Default model variants
@@ -14,6 +14,62 @@ class YOLOModelSize(str, Enum):
     MEDIUM = "yolo11m-seg.pt"  # Better accuracy
     LARGE = "yolo11l-seg.pt"  # High accuracy
     XLARGE = "yolo11x-seg.pt"  # Best accuracy
+
+
+_MODEL_SIZE_ALIASES: Dict[str, YOLOModelSize] = {
+    "n": YOLOModelSize.NANO,
+    "nano": YOLOModelSize.NANO,
+    "yolo11n": YOLOModelSize.NANO,
+    "yolo11n.pt": YOLOModelSize.NANO,
+    "yolo11n-seg": YOLOModelSize.NANO,
+    "yolo11n-seg.pt": YOLOModelSize.NANO,
+    "yolov8n": YOLOModelSize.NANO,
+    "yolov8n.pt": YOLOModelSize.NANO,
+    "yolov8n-seg": YOLOModelSize.NANO,
+    "yolov8n-seg.pt": YOLOModelSize.NANO,
+    "s": YOLOModelSize.SMALL,
+    "small": YOLOModelSize.SMALL,
+    "yolo11s": YOLOModelSize.SMALL,
+    "yolo11s.pt": YOLOModelSize.SMALL,
+    "yolo11s-seg": YOLOModelSize.SMALL,
+    "yolo11s-seg.pt": YOLOModelSize.SMALL,
+    "yolov8s": YOLOModelSize.SMALL,
+    "yolov8s.pt": YOLOModelSize.SMALL,
+    "yolov8s-seg": YOLOModelSize.SMALL,
+    "yolov8s-seg.pt": YOLOModelSize.SMALL,
+    "m": YOLOModelSize.MEDIUM,
+    "med": YOLOModelSize.MEDIUM,
+    "medium": YOLOModelSize.MEDIUM,
+    "yolo11m": YOLOModelSize.MEDIUM,
+    "yolo11m.pt": YOLOModelSize.MEDIUM,
+    "yolo11m-seg": YOLOModelSize.MEDIUM,
+    "yolo11m-seg.pt": YOLOModelSize.MEDIUM,
+    "yolov8m": YOLOModelSize.MEDIUM,
+    "yolov8m.pt": YOLOModelSize.MEDIUM,
+    "yolov8m-seg": YOLOModelSize.MEDIUM,
+    "yolov8m-seg.pt": YOLOModelSize.MEDIUM,
+    "l": YOLOModelSize.LARGE,
+    "large": YOLOModelSize.LARGE,
+    "yolo11l": YOLOModelSize.LARGE,
+    "yolo11l.pt": YOLOModelSize.LARGE,
+    "yolo11l-seg": YOLOModelSize.LARGE,
+    "yolo11l-seg.pt": YOLOModelSize.LARGE,
+    "yolov8l": YOLOModelSize.LARGE,
+    "yolov8l.pt": YOLOModelSize.LARGE,
+    "yolov8l-seg": YOLOModelSize.LARGE,
+    "yolov8l-seg.pt": YOLOModelSize.LARGE,
+    "x": YOLOModelSize.XLARGE,
+    "xl": YOLOModelSize.XLARGE,
+    "xlarge": YOLOModelSize.XLARGE,
+    "yolo11x": YOLOModelSize.XLARGE,
+    "yolo11x.pt": YOLOModelSize.XLARGE,
+    "yolo11x-seg": YOLOModelSize.XLARGE,
+    "yolo11x-seg.pt": YOLOModelSize.XLARGE,
+    "yolov8x": YOLOModelSize.XLARGE,
+    "yolov8x.pt": YOLOModelSize.XLARGE,
+    "yolov8x-seg": YOLOModelSize.XLARGE,
+    "yolov8x-seg.pt": YOLOModelSize.XLARGE,
+}
 
 
 class ExportFormat(str, Enum):
@@ -45,6 +101,17 @@ class YOLOTrainingConfig(BaseModel):
         default=YOLOModelSize.NANO,
         description="YOLO model variant to train"
     )
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _normalize_model_size(cls, v):
+        if isinstance(v, YOLOModelSize):
+            return v
+        if isinstance(v, str):
+            key = v.strip().lower()
+            if key in _MODEL_SIZE_ALIASES:
+                return _MODEL_SIZE_ALIASES[key]
+        return v
 
     pretrained: bool = Field(
         default=True,

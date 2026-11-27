@@ -34,8 +34,8 @@ def health_check():
     return {
         "status": "healthy",
         "timestamp": datetime.utcnow().isoformat(),
-        "service": "YOLO Assembly Vision API",
-        "version": "0.1.0"
+        "service": settings.APP_NAME,
+        "version": settings.APP_VERSION,
     }
 
 

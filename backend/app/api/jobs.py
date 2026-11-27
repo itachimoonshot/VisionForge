@@ -141,7 +141,7 @@ def create_job(
         )
 
     # Validate job config up front so invalid payloads fail fast with 422
-    job_config = job_data.config or {}
+    job_config = dict(job_data.config or {})
     if job_data.job_type == "render":
         try:
             BlenderRenderConfig(**job_config)
@@ -152,7 +152,9 @@ def create_job(
             )
     elif job_data.job_type == "train":
         try:
-            YOLOTrainingConfig(**job_config)
+            validated_train = YOLOTrainingConfig(**job_config)
+            if "model" in job_config:
+                job_config["model"] = validated_train.model.value
         except ValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -209,8 +211,15 @@ def create_job(
         raise
     except Exception as e:
         logger.error(f"Failed to create Celery task: {e}")
-        db.delete(job)
-        db.commit()
+        db.rollback()
+        try:
+            stale = db.query(TrainingJob).filter(TrainingJob.id == job_id).first()
+            if stale:
+                db.delete(stale)
+                db.commit()
+        except Exception as cleanup_exc:
+            logger.warning(f"Failed to clean up job {job_id}: {cleanup_exc}")
+            db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to create background task",

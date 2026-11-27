@@ -45,6 +45,11 @@ class DatabaseTask(Task):
             self._db = None
 
 
+def _to_uuid(value) -> UUID:
+    """Coerce string or UUID into a UUID instance for portable ORM queries."""
+    return value if isinstance(value, UUID) else UUID(str(value))
+
+
 def get_user_webhook_urls(db: Session, project_id: str) -> List[str]:
     """
     Get webhook URLs for a project's user.
@@ -57,7 +62,7 @@ def get_user_webhook_urls(db: Session, project_id: str) -> List[str]:
         List of webhook URLs
     """
     project = db.query(AssemblyProject).filter(
-        AssemblyProject.id == project_id
+        AssemblyProject.id == _to_uuid(project_id)
     ).first()
 
     if not project:
@@ -97,7 +102,7 @@ def send_webhook_notification(
     """
     try:
         # Get job to find project
-        job = db.query(TrainingJob).filter(TrainingJob.id == job_id).first()
+        job = db.query(TrainingJob).filter(TrainingJob.id == _to_uuid(job_id)).first()
         if not job:
             return
 
@@ -278,7 +283,7 @@ def render_synthetic_data(
         update_job_status(self.db, job_id, "RUNNING", progress=0)
 
         project = self.db.query(AssemblyProject).filter(
-            AssemblyProject.id == project_id
+            AssemblyProject.id == _to_uuid(project_id)
         ).first()
         if not project:
             error_msg = f"Project {project_id} not found"
@@ -382,35 +387,39 @@ def render_synthetic_data(
                 "status":          "completed",
                 **extra,
             }
-            update_job_status(self.db, job_id, "SUCCESS", progress=100, result_data=result)
-            logger.info(f"Rendering completed: {result}")
-            send_webhook_notification(
-                db=self.db, job_id=job_id, job_type="render",
-                status="SUCCESS", result_data=result,
-            )
+            if update_job_status(self.db, job_id, "SUCCESS", progress=100, result_data=result):
+                logger.info(f"Rendering completed: {result}")
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="render",
+                    status="SUCCESS", result_data=result,
+                )
             return result
         else:
             error_msg = render_result.error_message
             logger.error(f"Rendering failed: {error_msg}")
-            update_job_status(
+            if update_job_status(
                 self.db, job_id, "FAILED", progress=0,
                 result_data={
                     "error":       error_msg,
                     "blender_log": (render_result.blender_log or "")[-500:],
                 },
-            )
-            send_webhook_notification(
-                db=self.db, job_id=job_id, job_type="render",
-                status="FAILED", error_message=error_msg,
-            )
+            ):
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="render",
+                    status="FAILED", error_message=error_msg,
+                )
             return {"status": "failed", "error": error_msg,
                     "images_generated": render_result.images_generated}
 
     except Exception as e:
         error_msg = f"Unexpected error during rendering: {e}"
         logger.exception(error_msg)
-        update_job_status(self.db, job_id, "FAILED", progress=0,
-                         result_data={"error": error_msg})
+        if update_job_status(self.db, job_id, "FAILED", progress=0,
+                             result_data={"error": error_msg}):
+            send_webhook_notification(
+                db=self.db, job_id=job_id, job_type="render",
+                status="FAILED", error_message=error_msg,
+            )
         return {"status": "failed", "error": error_msg}
 
 
@@ -574,6 +583,8 @@ def _run_step_pipeline(
             normal_z=feat.normal_z,
             radius=feat.radius,
             depth=feat.depth,
+            width=feat.width,
+            length=feat.length,
             properties_json=feat.properties,
         ))
     db.commit()
@@ -634,8 +645,10 @@ def train_yolo_model(
         update_job_status(self.db, job_id, "RUNNING", progress=0)
 
         # Get job from database to find dataset
+        job_uid = _to_uuid(job_id)
+        project_uid = _to_uuid(project_id)
         job = self.db.query(TrainingJob).filter(
-            TrainingJob.id == job_id
+            TrainingJob.id == job_uid
         ).first()
 
         if not job:
@@ -652,7 +665,7 @@ def train_yolo_model(
         render_job = (
             self.db.query(TrainingJob)
             .filter(
-                TrainingJob.project_id == project_id,
+                TrainingJob.project_id == project_uid,
                 TrainingJob.stage == "render",
                 TrainingJob.status == "SUCCESS"
             )
@@ -704,7 +717,7 @@ def train_yolo_model(
 
         features = (
             self.db.query(PartFeature)
-            .filter(PartFeature.project_id == project_id)
+            .filter(PartFeature.project_id == project_uid)
             .all()
         )
         class_names, source = resolve_training_class_names(
@@ -771,25 +784,25 @@ def train_yolo_model(
                 "epochs_completed": training_result.epochs_completed,
                 "best_epoch": training_result.best_epoch,
                 "training_time_seconds": training_result.training_time_seconds,
-                "model_size": training_result.model_size.value,
+                "model_size": training_result.model_size.value if training_result.model_size else "unknown",
                 "num_classes": training_result.num_classes,
                 "class_names": training_result.class_names,
                 "metrics": training_result.final_metrics,
                 "status": "completed",
             }
 
-            update_job_status(self.db, job_id, "SUCCESS", progress=100, result_data=result)
-            logger.info(f"Training completed successfully: {result}")
-            send_webhook_notification(
-                db=self.db, job_id=job_id, job_type="train",
-                status="SUCCESS", result_data=result,
-            )
+            if update_job_status(self.db, job_id, "SUCCESS", progress=100, result_data=result):
+                logger.info(f"Training completed successfully: {result}")
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="train",
+                    status="SUCCESS", result_data=result,
+                )
             return result
         else:
             error_msg = training_result.error_message or "Training failed"
             logger.error(f"Training failed: {error_msg}")
 
-            update_job_status(
+            if update_job_status(
                 self.db, job_id, "FAILED", progress=0,
                 result_data={
                     "error": error_msg,
@@ -797,11 +810,11 @@ def train_yolo_model(
                     "epochs_completed": training_result.epochs_completed,
                 },
                 error_message=error_msg,
-            )
-            send_webhook_notification(
-                db=self.db, job_id=job_id, job_type="train",
-                status="FAILED", error_message=error_msg,
-            )
+            ):
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="train",
+                    status="FAILED", error_message=error_msg,
+                )
             return {
                 "status": "failed",
                 "error": error_msg,
@@ -812,13 +825,13 @@ def train_yolo_model(
         error_msg = f"Unexpected error during training: {str(e)}"
         logger.exception(error_msg)
 
-        update_job_status(
+        if update_job_status(
             self.db, job_id, "FAILED", progress=0,
             result_data={"error": error_msg},
             error_message=error_msg,
-        )
-        send_webhook_notification(
-            db=self.db, job_id=job_id, job_type="train",
-            status="FAILED", error_message=error_msg,
-        )
+        ):
+            send_webhook_notification(
+                db=self.db, job_id=job_id, job_type="train",
+                status="FAILED", error_message=error_msg,
+            )
         return {"status": "failed", "error": error_msg}

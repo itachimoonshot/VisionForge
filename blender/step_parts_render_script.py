@@ -99,8 +99,9 @@ def setup_materials(objects):
     random.seed(42)
     for i, obj in enumerate(objects):
         mat = bpy.data.materials.new(name=f"VF_Mat_{i}")
-        mat.use_nodes = True
-        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if bpy.app.version < (5, 0, 0):
+            mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get("Principled BSDF") if mat.node_tree else None
         if bsdf:
             hue = (i * 0.137) % 1.0  # golden-ratio spacing
             import colorsys
@@ -255,6 +256,8 @@ def build_schedule(annotated, base_obj):
     schedule = [all_objs] * full_n
 
     targets = [o for o, _ in annotated if o is not base_obj]
+    if not targets:
+        return [all_objs] * NUM_RENDERS
     iso_n = NUM_RENDERS - full_n
     for k in range(iso_n):
         tgt = targets[k % len(targets)]

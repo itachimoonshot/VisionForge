@@ -3,6 +3,7 @@ Authentication API endpoints.
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from loguru import logger
 
@@ -48,13 +49,20 @@ def register(user_data: UserCreate, db: Session = Depends(get_db)):
             detail="Email already registered"
         )
 
-    # Create new user
-    user = create_user(
-        db=db,
-        email=user_data.email,
-        password=user_data.password,
-        full_name=user_data.full_name
-    )
+    # Create new user (guard against concurrent duplicate registration race)
+    try:
+        user = create_user(
+            db=db,
+            email=user_data.email,
+            password=user_data.password,
+            full_name=user_data.full_name
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email already registered",
+        )
 
     logger.info(f"New user registered: {user.email}")
 

@@ -121,8 +121,9 @@ def normalize_part(obj, features: list) -> list:
 def setup_material(obj):
     """Simple metallic grey so features have visual contrast."""
     mat  = bpy.data.materials.new("VF_PartMaterial")
-    mat.use_nodes = True
-    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    if bpy.app.version < (5, 0, 0):
+        mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF") if mat.node_tree else None
     if bsdf:
         bsdf.inputs["Base Color"].default_value = (0.58, 0.60, 0.64, 1.0)
         bsdf.inputs["Metallic"].default_value   = 0.85

@@ -78,8 +78,9 @@ def import_standalone_mesh(mesh_path: str):
         obj.scale = obj.scale * scale
         if not obj.data.materials:
             mat = bpy.data.materials.new(name=f"VF_Mat_{obj.name}")
-            mat.use_nodes = True
-            bsdf = mat.node_tree.nodes.get("Principled BSDF")
+            if bpy.app.version < (5, 0, 0):
+                mat.use_nodes = True
+            bsdf = mat.node_tree.nodes.get("Principled BSDF") if mat.node_tree else None
             if bsdf:
                 bsdf.inputs["Base Color"].default_value = (0.58, 0.60, 0.64, 1.0)
                 bsdf.inputs["Roughness"].default_value = 0.45

@@ -42,8 +42,8 @@ router = APIRouter()
 @router.post("/upload", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
 async def upload_project(
     file: UploadFile = File(..., description="3D model file (.step, .stp, .blend, .obj, .stl, .fbx)"),
-    name: str = Form(..., description="Project name"),
-    description: Optional[str] = Form(None, description="Project description"),
+    name: str = Form(..., min_length=1, max_length=255, description="Project name"),
+    description: Optional[str] = Form(None, max_length=1000, description="Project description"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -63,6 +63,13 @@ async def upload_project(
     Raises:
         HTTPException: If file validation fails or storage quota exceeded
     """
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Project name cannot be empty",
+        )
+
     # Check storage quota (and pass remaining quota into streaming save)
     used_bytes = storage_service.get_user_storage_used(current_user.id)
     quota_bytes = current_user.storage_quota_mb * 1024 * 1024
@@ -92,7 +99,7 @@ async def upload_project(
         project = AssemblyProject(
             id=project_id,
             user_id=current_user.id,
-            name=name,
+            name=clean_name,
             description=description,
             file_path=file_path,
             file_size_mb=file_size_mb,
@@ -114,6 +121,7 @@ async def upload_project(
         raise
     except Exception as e:
         logger.error(f"Error creating project: {e}")
+        db.rollback()
         # Clean up file if database operation fails
         storage_service.delete_project_directory(current_user.id, project_id)
         raise HTTPException(
@@ -457,7 +465,7 @@ def download_project_file(
     from pathlib import Path
 
     file_path = Path(project.file_path)
-    if not file_path.exists():
+    if not file_path.is_file():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Project file not found on server",
@@ -496,7 +504,9 @@ def get_project_features(
     )
 
     present_indices = sorted({f.class_index for f in features})
-    class_names = [FEATURE_CLASS_ORDER[i] for i in present_indices if i < len(FEATURE_CLASS_ORDER)]
+    class_names = [
+        FEATURE_CLASS_ORDER[i] for i in present_indices if 0 <= i < len(FEATURE_CLASS_ORDER)
+    ]
 
     feature_responses = [
         PartFeatureResponse(

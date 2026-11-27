@@ -83,6 +83,27 @@ def class_names_from_map(
     return names
 
 
+MAX_CLASS_INDEX = 10000
+
+
+def _validate_object_to_class(raw_map: Any) -> Dict[str, int]:
+    """Validate and coerce an {object_name: class_index} mapping."""
+    if not isinstance(raw_map, dict) or not raw_map:
+        raise ValueError("object_to_class must be a non-empty dict")
+    obj_map: Dict[str, int] = {}
+    for k, v in raw_map.items():
+        if isinstance(v, bool) or not isinstance(v, (int, str)):
+            raise ValueError(f"Invalid class index for {k!r}: {v!r}")
+        idx = int(v)
+        if idx < 0 or idx > MAX_CLASS_INDEX:
+            raise ValueError(f"Class index out of range for {k!r}: {idx}")
+        name = str(k).strip()
+        if not name:
+            raise ValueError("Object name in class_map cannot be empty")
+        obj_map[name] = idx
+    return obj_map
+
+
 def parse_metadata_class_map(metadata: Optional[Dict[str, Any]]) -> Optional[Tuple[Dict[str, int], List[str]]]:
     """Extract class map from project metadata_json, if present."""
     if not metadata:
@@ -93,14 +114,19 @@ def parse_metadata_class_map(metadata: Optional[Dict[str, Any]]) -> Optional[Tup
         return None
 
     if isinstance(raw, dict) and "object_to_class" in raw:
-        obj_map = {str(k): int(v) for k, v in raw["object_to_class"].items()}
+        obj_map = _validate_object_to_class(raw["object_to_class"])
         class_names = raw.get("class_names")
-        if class_names:
-            return obj_map, [str(n) for n in class_names]
+        if class_names is not None:
+            if not isinstance(class_names, list) or not all(
+                isinstance(n, str) and n.strip() for n in class_names
+            ):
+                raise ValueError("class_names must be a list of non-empty strings")
+            if class_names:
+                return obj_map, [n.strip() for n in class_names]
         return obj_map, class_names_from_map(obj_map)
 
     if isinstance(raw, dict):
-        obj_map = {str(k): int(v) for k, v in raw.items()}
+        obj_map = _validate_object_to_class(raw)
         return obj_map, class_names_from_map(obj_map)
 
     return None

@@ -84,15 +84,15 @@ def _create_model_response(job: TrainingJob) -> ModelResponse:
     return ModelResponse(
         id=job.id,
         project_id=job.project_id,
-        model_path=result_data.get("model_path", ""),
+        model_path=result_data.get("model_path") or "",
         best_model_path=result_data.get("best_model_path"),
-        model_size=result_data.get("model_size", "unknown"),
-        num_classes=result_data.get("num_classes", 0),
+        model_size=result_data.get("model_size") or "unknown",
+        num_classes=result_data.get("num_classes") or 0,
         class_names=result_data.get("class_names"),
         metrics=result_data.get("metrics"),
-        epochs_completed=result_data.get("epochs_completed", 0),
+        epochs_completed=result_data.get("epochs_completed") or 0,
         best_epoch=result_data.get("best_epoch"),
-        training_time_seconds=result_data.get("training_time_seconds", 0.0),
+        training_time_seconds=result_data.get("training_time_seconds") or 0.0,
         created_at=job.created_at,
         status=job.status,
     )
@@ -326,11 +326,11 @@ def export_model(
             detail="Not authorized to access this model",
         )
 
-    # Get best model path
+    # Get best model path (fall back to last weights if best.pt wasn't written)
     result_data = job.result_data or {}
-    best_model_path = result_data.get("best_model_path")
+    best_model_path = result_data.get("best_model_path") or result_data.get("model_path")
 
-    if not best_model_path or not Path(best_model_path).exists():
+    if not best_model_path or not Path(best_model_path).is_file():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Model weights not found",

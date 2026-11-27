@@ -24,12 +24,12 @@ class JobCreate(BaseModel):
                 {
                     "project_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
                     "job_type": "render",
-                    "config": {"num_images": 100, "resolution": "1920x1080"}
+                    "config": {"num_renders": 100, "resolution_x": 1920, "resolution_y": 1080}
                 },
                 {
                     "project_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
                     "job_type": "train",
-                    "config": {"epochs": 50, "batch_size": 16, "model": "yolov8n"}
+                    "config": {"epochs": 50, "batch_size": 16, "model": "yolo11n-seg.pt"}
                 }
             ]
         }
