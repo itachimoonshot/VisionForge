@@ -1,0 +1,367 @@
+name: Build iOS IPA
+
+# Builds an unsigned iOS .ipa for AltStore / SideStore / Sideloadly (and an
+# optional signed .ipa + TestFlight upload when Apple signing secrets are set).
+#
+#   • Default runner: self-hosted Mac ([self-hosted, macOS]) — fast and free.
+#   • Manual run:     Actions tab → "Build iOS IPA" → Run workflow
+#                     (optionally pick `macos-latest` if the self-hosted Mac is offline)
+#   • On release:     publish a Release → builds IPA, attaches it to the Release,
+#                     and updates altstore-source.json on the default branch.
+#
+# Optional paid signing secrets:
+#   IOS_CERTIFICATE_BASE64, IOS_CERTIFICATE_PASSWORD,
+#   IOS_PROVISIONING_PROFILE_BASE64, IOS_TEAM_ID
+# Optional TestFlight upload secrets (requires signing secrets above):
+#   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_BASE64
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner to build on'
+        type: choice
+        default: self-hosted
+        options:
+          - self-hosted
+          - macos-latest
+  release:
+    types: [published]
+
+permissions:
+  contents: write   # attach IPA to release and push altstore-source.json update
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios:
+    name: Build iOS IPA
+    runs-on: ${{ fromJSON(inputs.runner == 'macos-latest' && '["macos-latest"]' || '["self-hosted", "macOS"]') }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure macOS toolchain PATH and check Flutter
+        id: toolchain
+        run: |
+          for dir in \
+            "/opt/homebrew/bin" \
+            "/opt/homebrew/sbin" \
+            "/opt/homebrew/opt/ruby/bin" \
+            "/opt/homebrew/share/flutter/bin" \
+            "/usr/local/bin" \
+            "$HOME/flutter/bin" \
+            "$HOME/development/flutter/bin" \
+            "$HOME/.pub-cache/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+              export PATH="$dir:$PATH"
+            fi
+          done
+
+          if command -v flutter >/dev/null 2>&1; then
+            echo "Found preinstalled Flutter: $(command -v flutter)"
+            flutter --version
+            echo "has_flutter=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Flutter not found on PATH; will install via subosito/flutter-action."
+            echo "has_flutter=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if command -v pod >/dev/null 2>&1; then
+            echo "Found CocoaPods: $(command -v pod) ($(pod --version))"
+          else
+            echo "::warning::CocoaPods (pod) not found on PATH"
+          fi
+
+      - name: Set up Flutter (fallback when not preinstalled)
+        if: steps.toolchain.outputs.has_flutter != 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        working-directory: flutter_app
+        run: flutter pub get
+
+      - name: Quality gate (analyze & test)
+        working-directory: flutter_app
+        run: |
+          flutter analyze --fatal-infos
+          flutter test
+
+      - name: Resolve iOS build version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          pubspec = pathlib.Path("flutter_app/pubspec.yaml").read_text(encoding="utf-8")
+          m = re.search(r"^version:\s*([^\s#]+)", pubspec, re.MULTILINE)
+          if not m:
+              raise SystemExit("Could not find version in flutter_app/pubspec.yaml")
+          raw = m.group(1)
+          if "+" in raw:
+              pub_name, pub_num = raw.split("+", 1)
+          else:
+              pub_name, pub_num = raw, "1"
+
+          build_name = pub_name
+          build_number = pub_num
+
+          if os.environ.get("EVENT_NAME") == "release":
+              tag = os.environ.get("RELEASE_TAG", "").strip().lstrip("vV")
+              tm = re.fullmatch(r"(\d+(?:\.\d+){1,2})(?:\+(\d+))?", tag)
+              if tm:
+                  build_name = tm.group(1)
+                  if tm.group(2):
+                      build_number = tm.group(2)
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"build_name={build_name}\n")
+              fh.write(f"build_number={build_number}\n")
+          print(f"Resolved version: {build_name} (build {build_number})")
+          PY
+
+      - name: Build unsigned iOS IPA (AltStore / SideStore / Sideloadly)
+        working-directory: flutter_app
+        env:
+          BUILD_NAME: ${{ steps.version.outputs.build_name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          rm -rf build/ipa-staging build/VisionForge-unsigned.ipa build/VisionForge-signed.ipa
+          flutter build ios --release --no-codesign \
+            --build-name="$BUILD_NAME" \
+            --build-number="$BUILD_NUMBER"
+
+          mkdir -p build/ipa-staging/Payload
+          cp -R build/ios/iphoneos/Runner.app build/ipa-staging/Payload/Runner.app
+          (cd build/ipa-staging && zip -qry ../VisionForge-unsigned.ipa Payload)
+          rm -rf build/ipa-staging
+
+          ls -lh build/VisionForge-unsigned.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" build/ios/iphoneos/Runner.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/ios/iphoneos/Runner.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/ios/iphoneos/Runner.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" build/ios/iphoneos/Runner.app/Info.plist
+
+      - name: Build signed iOS IPA (optional, when Apple signing secrets are set)
+        if: ${{ secrets.IOS_CERTIFICATE_BASE64 != '' && secrets.IOS_CERTIFICATE_PASSWORD != '' && secrets.IOS_PROVISIONING_PROFILE_BASE64 != '' && secrets.IOS_TEAM_ID != '' }}
+        working-directory: flutter_app
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          BUILD_NAME: ${{ steps.version.outputs.build_name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/visionforge-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 24)"
+          CERT_PATH="$RUNNER_TEMP/ios-dist.p12"
+          PROFILE_TMP="$RUNNER_TEMP/profile.mobileprovision"
+          PROFILE_PLIST="$RUNNER_TEMP/profile.plist"
+          EXPORT_PLIST="$RUNNER_TEMP/ExportOptions.plist"
+
+          echo "$IOS_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+          echo "$IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_TMP"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "$IOS_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc//\"/}"
+            [ -n "$kc" ] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+
+          security cms -D -i "$PROFILE_TMP" > "$PROFILE_PLIST"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$PROFILE_PLIST")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$PROFILE_PLIST")
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_DEST="$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          cp "$PROFILE_TMP" "$PROFILE_DEST"
+          echo "VISIONFORGE_INSTALLED_PROFILE=$PROFILE_DEST" >> "$GITHUB_ENV"
+
+          cat > "$EXPORT_PLIST" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>${IOS_TEAM_ID}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.yolovision.yoloVisionApp</key>
+              <string>${PROFILE_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+
+          flutter build ipa --release \
+            --build-name="$BUILD_NAME" \
+            --build-number="$BUILD_NUMBER" \
+            --export-options-plist="$EXPORT_PLIST"
+
+          IPA_FOUND=$(find build/ios/ipa -maxdepth 1 -name '*.ipa' | head -n 1)
+          if [ -z "$IPA_FOUND" ]; then
+            echo "::error::Signed IPA build produced no .ipa file"
+            exit 1
+          fi
+          cp "$IPA_FOUND" build/VisionForge-signed.ipa
+          ls -lh build/VisionForge-signed.ipa
+
+      - name: Upload signed IPA to TestFlight (optional)
+        if: ${{ secrets.IOS_CERTIFICATE_BASE64 != '' && secrets.IOS_CERTIFICATE_PASSWORD != '' && secrets.IOS_PROVISIONING_PROFILE_BASE64 != '' && secrets.IOS_TEAM_ID != '' && secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_KEY_BASE64 != '' }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYS_DIR="$RUNNER_TEMP/asc_private_keys"
+          mkdir -p "$KEYS_DIR"
+          KEY_FILE="$KEYS_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          echo "$ASC_KEY_BASE64" | base64 --decode > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          API_PRIVATE_KEYS_DIR="$KEYS_DIR" xcrun altool --upload-app \
+            --type ios \
+            --file flutter_app/build/VisionForge-signed.ipa \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Clean up temporary signing keychain and keys
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/visionforge-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/visionforge-signing.keychain-db" || true
+          fi
+          if [ -n "${VISIONFORGE_INSTALLED_PROFILE:-}" ] && [ -f "$VISIONFORGE_INSTALLED_PROFILE" ]; then
+            rm -f "$VISIONFORGE_INSTALLED_PROFILE"
+          fi
+          rm -rf \
+            "$RUNNER_TEMP/ios-dist.p12" \
+            "$RUNNER_TEMP/profile.mobileprovision" \
+            "$RUNNER_TEMP/profile.plist" \
+            "$RUNNER_TEMP/ExportOptions.plist" \
+            "$RUNNER_TEMP/asc_private_keys"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: visionforge-ios
+          path: |
+            flutter_app/build/VisionForge-unsigned.ipa
+            flutter_app/build/VisionForge-signed.ipa
+          if-no-files-found: error
+
+      - name: Attach IPA to GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: flutter_app/build/VisionForge-*.ipa
+
+      - name: Update AltStore source feed
+        if: github.event_name == 'release'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          RELEASE_DATE: ${{ github.event.release.published_at }}
+          BUILD_NAME: ${{ steps.version.outputs.build_name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          IPA_PATH="flutter_app/build/VisionForge-unsigned.ipa"
+          IPA_SIZE="$(stat -f%z "$IPA_PATH")"
+          MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' flutter_app/build/ios/iphoneos/Runner.app/Info.plist 2>/dev/null || echo '15.0')"
+          export IPA_SIZE MIN_OS
+
+          BRANCH="${DEFAULT_BRANCH:-master}"
+          git fetch origin "$BRANCH"
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+
+          python3 - <<'PY'
+          import datetime, json, os, pathlib
+
+          source_path = pathlib.Path("altstore-source.json")
+          data = json.loads(source_path.read_text(encoding="utf-8"))
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          version = os.environ["BUILD_NAME"]
+          build_version = os.environ["BUILD_NUMBER"]
+          size = int(os.environ["IPA_SIZE"])
+          min_os = os.environ.get("MIN_OS", "15.0").strip() or "15.0"
+
+          date_str = os.environ.get("RELEASE_DATE", "").strip()
+          if not date_str:
+              date_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          notes = (os.environ.get("RELEASE_BODY") or "").strip()
+          if not notes:
+              notes = f"VisionForge {version} release."
+
+          download_url = f"https://github.com/{repo}/releases/download/{tag}/VisionForge-unsigned.ipa"
+
+          entry = {
+              "version": version,
+              "buildVersion": build_version,
+              "date": date_str,
+              "localizedDescription": notes,
+              "downloadURL": download_url,
+              "size": size,
+              "minOSVersion": min_os,
+          }
+
+          target_bundle = "com.yolovision.yoloVisionApp"
+          app = next((a for a in data.get("apps", []) if a.get("bundleIdentifier") == target_bundle), None)
+          if app is None:
+              raise SystemExit(f"App {target_bundle} not found in altstore-source.json")
+
+          versions = [
+              v for v in app.get("versions", [])
+              if not (v.get("version") == version and v.get("buildVersion") == build_version)
+          ]
+          versions.insert(0, entry)
+          app["versions"] = versions
+
+          source_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print(f"Updated altstore-source.json with {version} ({build_version}), {size} bytes")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add altstore-source.json
+          if git diff --cached --quiet; then
+            echo "altstore-source.json unchanged; skipping commit."
+          else
+            git commit -m "chore(release): update altstore-source.json for ${RELEASE_TAG}"
+            git push origin "HEAD:${BRANCH}"
+          fi

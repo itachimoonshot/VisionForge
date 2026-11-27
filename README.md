@@ -175,8 +175,8 @@ Set the backend URL on the login screen (or **Settings**), sign in, then: **New 
 ### Install on a phone (for end users)
 
 - **Android** — download the latest **`app-release.apk`** from the [Releases](../../releases) page and install it (allow "install from unknown sources" once). No account, no fee. APKs are built automatically by [GitHub Actions](.github/workflows/build-android.yml) on each release.
-- **iOS (developer testing)** — build on your Mac and run on your *own* iPhone with a **free Apple ID** (no paid account). Step-by-step + troubleshooting in **[docs/IOS_TESTING.md](docs/IOS_TESTING.md)**.
-- **iOS (other users)** — Apple has no free download-and-install path; distribute via TestFlight (paid account). See **[docs/INSTALL.md](docs/INSTALL.md)**.
+- **iOS (free via AltStore / SideStore)** — add the official VisionForge source URL in **AltStore** or **SideStore** (`https://raw.githubusercontent.com/dawarazhar11/VisionForge/master/altstore-source.json`), or sideload `VisionForge-unsigned.ipa` from [Releases](../../releases) with Sideloadly. Built automatically on each release by [`.github/workflows/build-ios.yml`](.github/workflows/build-ios.yml). See **[docs/INSTALL.md](docs/INSTALL.md)** for setup and self-hosted Mac runner instructions.
+- **iOS (developer build / TestFlight)** — build on your Mac with a **free Apple ID** (**[docs/IOS_TESTING.md](docs/IOS_TESTING.md)**) or configure paid TestFlight distribution (**[docs/INSTALL.md](docs/INSTALL.md)**).
 
 ## Architecture
 
@@ -227,7 +227,7 @@ Class names flow from the render job → training → the served `labels.txt`, s
 
 | Document | Description |
 |----------|-------------|
-| [Install (app)](docs/INSTALL.md) | Installing the mobile app — Android APK & iOS options |
+| [Install (app)](docs/INSTALL.md) | Installing the mobile app — Android APK, iOS AltStore/SideStore, TestFlight & runner setup |
 | [iOS testing](docs/IOS_TESTING.md) | Build on your Mac, run on your iPhone (free Apple ID) + troubleshooting |
 | [Setup (backend)](docs/SETUP.md) | Install paths, dependency reproducibility, platform notes |
 | [Deployment](docs/DEPLOYMENT.md) | Production deployment (Docker Compose, native, mobile signing) |
@@ -239,7 +239,7 @@ Class names flow from the render job → training → the served `labels.txt`, s
 
 ## Project Status
 
-VisionForge **v1.0** is feature-complete end-to-end: upload (`.step`/`.stp`/`.blend`/`.obj`/`.stl`/`.fbx`) → dynamic class mapping → headless Blender rendering with annotated previews → YOLO training with live SSE progress → TFLite/ONNX/CoreML export → on-device Flutter detection, backed by automated GitHub Actions CI ([`ci.yml`](.github/workflows/ci.yml), [`build-android.yml`](.github/workflows/build-android.yml)). Detection quality depends on the training data: more renders, realistic materials, and more epochs improve real-world accuracy.
+VisionForge **v1.0** is feature-complete end-to-end: upload (`.step`/`.stp`/`.blend`/`.obj`/`.stl`/`.fbx`) → dynamic class mapping → headless Blender rendering with annotated previews → YOLO training with live SSE progress → TFLite/ONNX/CoreML export → on-device Flutter detection, backed by automated GitHub Actions CI ([`ci.yml`](.github/workflows/ci.yml), [`build-android.yml`](.github/workflows/build-android.yml), [`build-ios.yml`](.github/workflows/build-ios.yml)). Detection quality depends on the training data: more renders, realistic materials, and more epochs improve real-world accuracy.
 
 ## License
 
