@@ -6,9 +6,22 @@ Run inside the worker container:
 Objects use custom names so the generic render pipeline must resolve
 classes dynamically (no desk preset match).
 """
+import os
+import sys
+from pathlib import Path
 import bpy
 
-OUT_PATH = "/app/storage/e2e/generic_parts.blend"
+
+def _resolve_out_path() -> str:
+    if "--" in sys.argv:
+        idx = sys.argv.index("--")
+        if idx + 1 < len(sys.argv) and sys.argv[idx + 1].strip():
+            return sys.argv[idx + 1].strip()
+    return os.environ.get("OUT_PATH", "/app/storage/e2e/generic_parts.blend")
+
+
+OUT_PATH = _resolve_out_path()
+Path(OUT_PATH).parent.mkdir(parents=True, exist_ok=True)
 
 # Wipe default scene
 bpy.ops.wm.read_factory_settings(use_empty=True)
