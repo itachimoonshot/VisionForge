@@ -156,7 +156,41 @@ def setup_eevee():
         pass
 
 
-def randomize_camera(cam, look_at=None, r_range=(3.5, 6.0)):
+def objects_bounding_sphere(objs):
+    pts = []
+    for obj in objs:
+        for corner in obj.bound_box:
+            pts.append(obj.matrix_world @ Vector(corner))
+    if not pts:
+        return Vector((0.0, 0.0, 0.0)), 1.0
+    mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    center = (mn + mx) * 0.5
+    radius = max(((p - center).length for p in pts), default=1.0)
+    return center, max(radius, 0.1)
+
+
+def compute_orbit_distance_range(cam, scene, radius, min_fill=0.40, max_fill=0.72):
+    """Derive camera distance range from FOV so visible parts never clip out of frame."""
+    lens = max(float(cam.data.lens), 1.0)
+    sensor_w = float(getattr(cam.data, "sensor_width", 36.0))
+    aspect = float(scene.render.resolution_x) / max(float(scene.render.resolution_y), 1.0)
+    if aspect >= 1.0:
+        eff_w = sensor_w
+        eff_h = sensor_w / aspect
+    else:
+        eff_h = sensor_w
+        eff_w = sensor_w * aspect
+    tan_half = (min(eff_w, eff_h) * 0.5) / lens
+    safe_radius = max(float(radius), 0.1)
+    r_min = safe_radius / (max_fill * tan_half)
+    r_max = safe_radius / (min_fill * tan_half)
+    cam.data.clip_start = min(cam.data.clip_start, max(0.01, r_min * 0.05))
+    cam.data.clip_end = max(cam.data.clip_end, r_max * 4.0)
+    return (r_min, r_max)
+
+
+def randomize_camera(cam, look_at=None, r_range=(6.0, 10.0)):
     """Place the camera on a random hemisphere point looking at `look_at`
     (origin by default). For isolation passes we aim at the target part so it
     fills the frame."""
@@ -313,11 +347,16 @@ def main():
         # Aim at the assembly center for full frames, at the target part
         # (the non-base visible object) for isolation frames.
         if is_full:
-            randomize_camera(cam)
+            asm_center, asm_radius = objects_bounding_sphere(objects)
+            full_r_range = compute_orbit_distance_range(cam, scene, asm_radius)
+            randomize_camera(cam, look_at=asm_center, r_range=full_r_range)
         else:
             tgt = next((o for o in visible if o is not base_obj), visible[0])
-            randomize_camera(cam, look_at=world_bbox_center(tgt),
-                             r_range=(2.0, 4.0))
+            tgt_center, tgt_radius = objects_bounding_sphere([tgt])
+            iso_r_range = compute_orbit_distance_range(
+                cam, scene, max(tgt_radius, 0.25), min_fill=0.35, max_fill=0.70
+            )
+            randomize_camera(cam, look_at=tgt_center, r_range=iso_r_range)
         randomize_lights(base_lights)
 
         img_path = OUTPUT_DIR / f"render_{i:04d}.png"

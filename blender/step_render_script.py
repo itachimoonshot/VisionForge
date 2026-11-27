@@ -107,10 +107,20 @@ def normalize_part(obj, features: list) -> list:
               (cy - bbox_ctr.y) * scale,
               (cz - bbox_ctr.z) * scale]
 
-        tf = dict(feat)           # shallow copy — safe, we only reassign scalars
+        tf = dict(feat)           # shallow copy — copy mutable properties dict too
         tf["center"] = tc
         tf["radius"] = (feat.get("radius") or 0.0) * scale
         tf["depth"]  = (feat.get("depth")  or 0.0) * scale
+        if feat.get("width") is not None:
+            tf["width"] = feat["width"] * scale
+        if feat.get("length") is not None:
+            tf["length"] = feat["length"] * scale
+        props = dict(feat.get("properties") or {})
+        if isinstance(props.get("area"), (int, float)):
+            props["area"] = props["area"] * (scale * scale)
+        if isinstance(props.get("surface_area"), (int, float)):
+            props["surface_area"] = props["surface_area"] * (scale * scale)
+        tf["properties"] = props
         # Normal is a unit vector — no scaling needed
         tf_features.append(tf)
 
@@ -175,15 +185,33 @@ def setup_eevee():
 
 # ─── Camera randomisation ─────────────────────────────────────────────────────
 
-def randomize_camera(cam):
+def compute_orbit_distance_range(cam, scene, radius: float, min_fill: float = 0.50, max_fill: float = 0.80):
+    """Derive camera distance range from camera FOV so the part stays cleanly framed."""
+    lens = max(float(cam.data.lens), 1.0)
+    sensor_w = float(getattr(cam.data, "sensor_width", 36.0))
+    aspect = float(scene.render.resolution_x) / max(float(scene.render.resolution_y), 1.0)
+    if aspect >= 1.0:
+        eff_w = sensor_w
+        eff_h = sensor_w / aspect
+    else:
+        eff_h = sensor_w
+        eff_w = sensor_w * aspect
+    tan_half = (min(eff_w, eff_h) * 0.5) / lens
+    safe_radius = max(float(radius), 0.25)
+    r_min = max(3.0, safe_radius / (max_fill * tan_half))
+    r_max = max(r_min * 1.4, safe_radius / (min_fill * tan_half))
+    cam.data.clip_end = max(cam.data.clip_end, r_max * 4.0)
+    return (r_min, r_max)
+
+
+def randomize_camera(cam, r_range=(4.5, 7.5)):
     """
     Place camera on a hemisphere above the part, pointing at the origin.
     Elevation 20–70° keeps the part fully in frame; azimuth is full 360°.
-    Distance randomised between 3.5–6.0 Blender units (part fits in 2-unit cube).
     """
     elev = math.radians(random.uniform(20.0, 70.0))
     azim = random.uniform(0.0, 2.0 * math.pi)
-    r    = random.uniform(3.5, 6.0)
+    r    = random.uniform(*r_range)
 
     x = r * math.cos(elev) * math.cos(azim)
     y = r * math.cos(elev) * math.sin(azim)
@@ -233,8 +261,9 @@ def _sample_feature_points(feat: dict) -> list:
         perp1    = normal_v.orthogonal().normalized()
         perp2    = normal_v.cross(perp1).normalized()
 
-        # 8 points around each circular end of the feature
-        for end_offset in ([0.0] + ([depth] if depth > 1e-6 else [])):
+        # 8 points around each circular end of the feature (centred on face centroid)
+        end_offsets = [-depth * 0.5, depth * 0.5] if depth > 1e-6 else [0.0]
+        for end_offset in end_offsets:
             end_pt = Vector((cx, cy, cz)) + normal_v * end_offset
             for deg in range(0, 360, 45):
                 a = math.radians(deg)
@@ -309,10 +338,13 @@ def main():
     type_to_idx = {name: idx for idx, name in enumerate(CLASS_NAMES)}
 
     scene = bpy.context.scene
+    part_corners = [part.matrix_world @ Vector(c) for c in part.bound_box]
+    part_radius = max((c.length for c in part_corners), default=1.0)
+    cam_r_range = compute_orbit_distance_range(cam, scene, part_radius)
     total_annotations = 0
 
     for i in range(NUM_RENDERS):
-        randomize_camera(cam)
+        randomize_camera(cam, r_range=cam_r_range)
         randomize_lights(base_lights)
 
         # ── Render ──

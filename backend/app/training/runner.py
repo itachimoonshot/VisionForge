@@ -68,6 +68,7 @@ class YOLOTrainer:
         config: YOLOTrainingConfig,
         output_dir: Path,
         progress_callback: Optional[Callable[[int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ):
         """
         Initialize YOLO trainer.
@@ -77,16 +78,19 @@ class YOLOTrainer:
             output_dir: Directory for training outputs
             progress_callback: Optional callback for progress updates
                               Signature: callback(progress: int, message: str)
+            cancel_check: Optional callable returning True when job is cancelled
         """
         self.config = config
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.progress_callback = progress_callback
+        self.cancel_check = cancel_check
 
         self.model = None
         self.data_yaml_path: Optional[Path] = None
         self.dataset_stats: Optional[Dict] = None
         self._epochs_completed: int = 0
+        self._cancelled: bool = False
 
     def train(
         self,
@@ -110,19 +114,32 @@ class YOLOTrainer:
             TrainingResult with metrics and paths
         """
         start_time = time.time()
+        self._cancelled = False
 
         try:
             # Step 1: Prepare dataset
             self._update_progress(10, "Preparing dataset...")
             self._prepare_dataset(dataset_dir)
 
+            if self.cancel_check and self.cancel_check():
+                self._cancelled = True
+                return self._cancelled_result(start_time)
+
             # Step 2: Initialize model
             self._update_progress(20, "Loading YOLO model...")
             self._initialize_model()
 
+            if self.cancel_check and self.cancel_check():
+                self._cancelled = True
+                return self._cancelled_result(start_time)
+
             # Step 3: Train model
             self._update_progress(30, "Training model...")
             training_results = self._execute_training(project_name)
+
+            if self._cancelled or (self.cancel_check and self.cancel_check()):
+                self._cancelled = True
+                return self._cancelled_result(start_time)
 
             # Step 4: Extract results
             self._update_progress(95, "Saving results...")
@@ -146,7 +163,7 @@ class YOLOTrainer:
                 model_path=None,
                 best_model_path=None,
                 final_metrics=None,
-                epochs_completed=0,
+                epochs_completed=self._epochs_completed,
                 best_epoch=None,
                 training_time_seconds=time.time() - start_time,
                 model_size=self.config.model,
@@ -157,8 +174,26 @@ class YOLOTrainer:
                 training_log=None,
             )
 
-            self._update_progress(100, f"Training failed: {str(e)}")
             return result
+
+    def _cancelled_result(self, start_time: float) -> TrainingResult:
+        """Build a failure TrainingResult for a cancelled training run."""
+        logger.info("Training stopped due to job cancellation")
+        return TrainingResult(
+            success=False,
+            model_path=None,
+            best_model_path=None,
+            final_metrics=None,
+            epochs_completed=self._epochs_completed,
+            best_epoch=None,
+            training_time_seconds=time.time() - start_time,
+            model_size=self.config.model if self.config else None,
+            num_classes=self.dataset_stats.get("num_classes", 0) if self.dataset_stats else 0,
+            class_names=self.config.class_names if self.config else None,
+            output_dir=str(self.output_dir),
+            error_message="Job cancelled",
+            training_log=None,
+        )
 
     def _prepare_dataset(self, dataset_dir: Path):
         """
@@ -278,6 +313,11 @@ class YOLOTrainer:
         def _on_fit_epoch_end(trainer_obj):
             current_epoch = getattr(trainer_obj, "epoch", self._epochs_completed) + 1
             self._epochs_completed = current_epoch
+            if self.cancel_check and self.cancel_check():
+                self._cancelled = True
+                trainer_obj.stop = True
+                logger.info(f"Cancellation detected after epoch {current_epoch}; stopping training")
+                return
             pct = 30 + int(min(1.0, current_epoch / total_epochs) * 60)
             self._update_progress(pct, f"Epoch {current_epoch}/{total_epochs}")
 
@@ -424,6 +464,11 @@ class YOLOTrainer:
 
         model = YOLO(str(model_path))
         export_path = model.export(format=format, **export_kwargs)
+        resolved = Path(export_path)
+        if format.lower() == "tflite" and resolved.is_dir():
+            tflite_candidates = sorted(resolved.glob("*.tflite"))
+            if tflite_candidates:
+                resolved = tflite_candidates[0]
 
-        logger.info(f"Model exported to {export_path}")
-        return Path(export_path)
+        logger.info(f"Model exported to {resolved}")
+        return resolved

@@ -3,6 +3,7 @@ Webhook notification service for job completion events.
 """
 import httpx
 import asyncio
+import json
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 from loguru import logger
@@ -41,11 +42,16 @@ class WebhookService:
         Returns:
             True if successful, False otherwise
         """
-        webhook_payload = {
-            "event": event_type,
-            "timestamp": datetime.utcnow().isoformat(),
-            "data": payload
-        }
+        webhook_payload = json.loads(
+            json.dumps(
+                {
+                    "event": event_type,
+                    "timestamp": datetime.utcnow().isoformat(),
+                    "data": payload,
+                },
+                default=str,
+            )
+        )
 
         default_headers = {
             "Content-Type": "application/json",

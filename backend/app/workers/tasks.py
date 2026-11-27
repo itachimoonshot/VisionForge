@@ -5,12 +5,14 @@ import os
 import json
 import time
 import asyncio
+import concurrent.futures
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from celery import Task
 from loguru import logger
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from uuid import UUID
 
 from app.celery_app import celery_app
@@ -81,6 +83,30 @@ def get_user_webhook_urls(db: Session, project_id: str) -> List[str]:
     return urls
 
 
+def _run_async(coro):
+    """Run an async coroutine safely from sync Celery tasks even if a loop is active."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def is_job_cancelled(db: Session, job_id: str) -> bool:
+    """Return True if the job has been marked CANCELLED or deleted in the database."""
+    try:
+        uid = _to_uuid(job_id)
+        job = db.query(TrainingJob).filter(TrainingJob.id == uid).first()
+        if not job:
+            return True
+        db.refresh(job)
+        return job.status == "CANCELLED"
+    except Exception as exc:
+        logger.debug(f"Could not check cancellation state for job {job_id}: {exc}")
+        return False
+
+
 def send_webhook_notification(
     db: Session,
     job_id: str,
@@ -113,8 +139,8 @@ def send_webhook_notification(
             logger.debug(f"No webhook URLs configured for job {job_id}")
             return
 
-        # Send webhook notifications asynchronously
-        asyncio.run(
+        # Send webhook notifications asynchronously (safe whether or not an event loop is running)
+        _run_async(
             webhook_service.notify_job_completed(
                 webhook_urls=webhook_urls,
                 job_id=str(job_id),
@@ -182,6 +208,7 @@ def update_job_status(
         merged = dict(job.metrics_json or {})
         merged.update(result_data)
         job.metrics_json = merged  # Assign new dict to trigger SQLAlchemy change detection
+        flag_modified(job, "metrics_json")
 
     db.commit()
     logger.info(f"Job {job_id} status updated: {status} (progress: {progress}%)")
@@ -237,7 +264,8 @@ def echo_task(self, message: str, job_id: str = None) -> Dict[str, Any]:
 
     # Update job status if job_id provided
     if job_id:
-        update_job_status(self.db, job_id, "RUNNING", progress=0)
+        if not update_job_status(self.db, job_id, "RUNNING", progress=0):
+            return {"status": "cancelled"}
 
     # Simulate work with progress updates
     for i in range(1, 6):
@@ -246,7 +274,8 @@ def echo_task(self, message: str, job_id: str = None) -> Dict[str, Any]:
         logger.info(f"Echo task progress: {progress}%")
 
         if job_id:
-            update_job_status(self.db, job_id, "RUNNING", progress=progress)
+            if not update_job_status(self.db, job_id, "RUNNING", progress=progress):
+                return {"status": "cancelled"}
 
     result = {
         "message": f"Echo: {message}",
@@ -256,7 +285,8 @@ def echo_task(self, message: str, job_id: str = None) -> Dict[str, Any]:
 
     # Mark job as complete
     if job_id:
-        update_job_status(self.db, job_id, "SUCCESS", progress=100, result_data=result)
+        if not update_job_status(self.db, job_id, "SUCCESS", progress=100, result_data=result):
+            return {"status": "cancelled"}
 
     logger.info(f"Echo task completed: {result}")
     return result
@@ -280,26 +310,40 @@ def render_synthetic_data(
     logger.info(f"Rendering task started for project {project_id}")
 
     try:
-        update_job_status(self.db, job_id, "RUNNING", progress=0)
+        if not update_job_status(self.db, job_id, "RUNNING", progress=0):
+            logger.info(f"Render job {job_id} already cancelled before start; aborting")
+            return {"status": "cancelled"}
 
         project = self.db.query(AssemblyProject).filter(
             AssemblyProject.id == _to_uuid(project_id)
         ).first()
         if not project:
             error_msg = f"Project {project_id} not found"
-            update_job_status(self.db, job_id, "FAILED", result_data={"error": error_msg})
+            if update_job_status(self.db, job_id, "FAILED", result_data={"error": error_msg}, error_message=error_msg):
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="render",
+                    status="FAILED", error_message=error_msg,
+                )
             return {"status": "failed", "error": error_msg}
 
         if not os.path.exists(project.file_path):
             error_msg = f"Project file not found: {project.file_path}"
-            update_job_status(self.db, job_id, "FAILED", result_data={"error": error_msg})
+            if update_job_status(self.db, job_id, "FAILED", result_data={"error": error_msg}, error_message=error_msg):
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="render",
+                    status="FAILED", error_message=error_msg,
+                )
             return {"status": "failed", "error": error_msg}
 
         try:
             render_config = BlenderRenderConfig(**config)
         except Exception as e:
             error_msg = f"Invalid render configuration: {e}"
-            update_job_status(self.db, job_id, "FAILED", result_data={"error": error_msg})
+            if update_job_status(self.db, job_id, "FAILED", result_data={"error": error_msg}, error_message=error_msg):
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="render",
+                    status="FAILED", error_message=error_msg,
+                )
             return {"status": "failed", "error": error_msg}
 
         output_dir = (
@@ -311,8 +355,15 @@ def render_synthetic_data(
             blender_path = get_blender_path()
         except FileNotFoundError as e:
             error_msg = f"Blender not found: {e}"
-            update_job_status(self.db, job_id, "FAILED", result_data={"error": error_msg})
+            if update_job_status(self.db, job_id, "FAILED", result_data={"error": error_msg}, error_message=error_msg):
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="render",
+                    status="FAILED", error_message=error_msg,
+                )
             return {"status": "failed", "error": error_msg}
+
+        def _is_cancelled() -> bool:
+            return is_job_cancelled(self.db, job_id)
 
         # ── Branch on file type ───────────────────────────────────────────────
         file_ext = Path(project.file_path).suffix.lower()
@@ -329,6 +380,7 @@ def render_synthetic_data(
                 render_config=render_config,
                 blender_path=blender_path,
                 project_metadata=project.metadata_json,
+                cancel_check=_is_cancelled,
             )
         elif is_mesh:
             extra = {}
@@ -336,7 +388,11 @@ def render_synthetic_data(
             def _progress(p: int):
                 update_job_status(self.db, job_id, "RUNNING", progress=p)
 
-            runner = BlenderRunner(blender_path=blender_path, progress_callback=_progress)
+            runner = BlenderRunner(
+                blender_path=blender_path,
+                progress_callback=_progress,
+                cancel_check=_is_cancelled,
+            )
             render_result = runner.render_mesh_geometry(
                 mesh_file_path=project.file_path,
                 output_dir=str(output_dir),
@@ -353,7 +409,11 @@ def render_synthetic_data(
             def _progress(p: int):
                 update_job_status(self.db, job_id, "RUNNING", progress=p)
 
-            runner = BlenderRunner(blender_path=blender_path, progress_callback=_progress)
+            runner = BlenderRunner(
+                blender_path=blender_path,
+                progress_callback=_progress,
+                cancel_check=_is_cancelled,
+            )
             render_result = runner.render_synthetic_data(
                 blend_file_path=project.file_path,
                 output_dir=str(output_dir),
@@ -366,6 +426,10 @@ def render_synthetic_data(
                 extra["class_names"] = render_result.class_names
             if render_result.class_map_source:
                 extra["class_map_source"] = render_result.class_map_source
+
+        if _is_cancelled():
+            logger.info(f"Render job {job_id} was cancelled; exiting cleanly")
+            return {"status": "cancelled"}
 
         # ── Handle result ─────────────────────────────────────────────────────
         if render_result.success:
@@ -432,6 +496,7 @@ def _run_step_parts_pipeline(
     blender_path: str,
     project_metadata: Optional[Dict[str, Any]],
     parts_dir: Path,
+    cancel_check=None,
 ) -> tuple:
     """
     Part-name rendering for multi-component STEP assemblies (DAW-118):
@@ -483,7 +548,11 @@ def _run_step_parts_pipeline(
     def _progress(p: int):
         update_job_status(db, job_id, "RUNNING", progress=20 + int(p * 0.80))
 
-    runner = BlenderRunner(blender_path=blender_path, progress_callback=_progress)
+    runner = BlenderRunner(
+        blender_path=blender_path,
+        progress_callback=_progress,
+        cancel_check=cancel_check,
+    )
     render_result = runner.render_step_parts(
         parts_json_path=str(parts_json),
         output_dir=str(output_dir),
@@ -507,6 +576,7 @@ def _run_step_pipeline(
     render_config: BlenderRenderConfig,
     blender_path: str,
     project_metadata: Optional[Dict[str, Any]] = None,
+    cancel_check=None,
 ) -> tuple:
     """
     STEP rendering sub-pipeline (module-level so Celery serialisation is clean):
@@ -527,6 +597,13 @@ def _run_step_pipeline(
     parts_dir = output_dir / "step_parts"
     assembly = read_step_assembly(file_path, str(parts_dir))
 
+    if cancel_check and cancel_check():
+        return BER(
+            success=False, output_dir=str(output_dir),
+            images_generated=0, labels_generated=0,
+            error_message="Job cancelled",
+        ), {}
+
     if assembly.success and len(assembly.components) >= 2:
         return _run_step_parts_pipeline(
             db=db,
@@ -537,6 +614,7 @@ def _run_step_pipeline(
             blender_path=blender_path,
             project_metadata=project_metadata,
             parts_dir=parts_dir,
+            cancel_check=cancel_check,
         )
 
     if assembly.success:
@@ -606,7 +684,11 @@ def _run_step_pipeline(
     def _progress(p: int):
         update_job_status(db, job_id, "RUNNING", progress=30 + int(p * 0.70))
 
-    runner = BlenderRunner(blender_path=blender_path, progress_callback=_progress)
+    runner = BlenderRunner(
+        blender_path=blender_path,
+        progress_callback=_progress,
+        cancel_check=cancel_check,
+    )
     render_result = runner.render_step_geometry(
         stl_path=parse_result.stl_path,
         features_json_path=str(features_json),
@@ -641,8 +723,10 @@ def train_yolo_model(
     logger.info(f"Training task started for project {project_id}")
 
     try:
-        # Update job status
-        update_job_status(self.db, job_id, "RUNNING", progress=0)
+        # Update job status (abort early if already cancelled or deleted)
+        if not update_job_status(self.db, job_id, "RUNNING", progress=0):
+            logger.info(f"Training job {job_id} already cancelled before start; aborting")
+            return {"status": "cancelled"}
 
         # Get job from database to find dataset
         job_uid = _to_uuid(job_id)
@@ -676,10 +760,15 @@ def train_yolo_model(
         if not render_job or not render_job.metrics_json:
             error_msg = "No successful rendering found for this project. Please render dataset first."
             logger.error(error_msg)
-            update_job_status(
+            if update_job_status(
                 self.db, job_id, "FAILED", progress=0,
-                result_data={"error": error_msg}
-            )
+                result_data={"error": error_msg},
+                error_message=error_msg,
+            ):
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="train",
+                    status="FAILED", error_message=error_msg,
+                )
             return {"status": "failed", "error": error_msg}
 
         # Get dataset directory from render job (stored in metrics_json)
@@ -739,10 +828,15 @@ def train_yolo_model(
         except Exception as e:
             error_msg = f"Invalid training configuration: {str(e)}"
             logger.error(error_msg)
-            update_job_status(
+            if update_job_status(
                 self.db, job_id, "FAILED", progress=0,
-                result_data={"error": error_msg}
-            )
+                result_data={"error": error_msg},
+                error_message=error_msg,
+            ):
+                send_webhook_notification(
+                    db=self.db, job_id=job_id, job_type="train",
+                    status="FAILED", error_message=error_msg,
+                )
             return {"status": "failed", "error": error_msg}
 
         # Create output directory for trained models
@@ -752,6 +846,9 @@ def train_yolo_model(
 
         logger.info(f"Training config: {training_config}")
         logger.info(f"Output directory: {output_dir}")
+
+        def _is_cancelled() -> bool:
+            return is_job_cancelled(self.db, job_id)
 
         # Progress callback for real-time updates
         def progress_callback(progress: int, message: str):
@@ -764,7 +861,8 @@ def train_yolo_model(
         trainer = YOLOTrainer(
             config=training_config,
             output_dir=output_dir,
-            progress_callback=progress_callback
+            progress_callback=progress_callback,
+            cancel_check=_is_cancelled,
         )
 
         # Execute training
@@ -773,6 +871,10 @@ def train_yolo_model(
             dataset_dir=dataset_dir,
             project_name=f"project_{project_id}"
         )
+
+        if _is_cancelled():
+            logger.info(f"Training job {job_id} was cancelled; exiting cleanly")
+            return {"status": "cancelled"}
 
         # Handle training result
         if training_result.success:

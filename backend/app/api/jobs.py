@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.orm import Session, joinedload, sessionmaker
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy import func
 from loguru import logger
 
@@ -32,7 +33,7 @@ SSE_KEEPALIVE_INTERVAL_TICKS = 10
 
 
 def _format_sse_event(event: str, data: dict) -> str:
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
 def _job_progress_payload(job: TrainingJob) -> dict:
@@ -200,6 +201,7 @@ def create_job(
         merged_metrics = dict(job.metrics_json or {})
         merged_metrics["celery_task_id"] = task.id
         job.metrics_json = merged_metrics
+        flag_modified(job, "metrics_json")
         db.commit()
         db.refresh(job)
 

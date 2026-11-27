@@ -3,6 +3,7 @@ Webhook management API endpoints.
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from loguru import logger
 from typing import List
 import time
@@ -91,6 +92,7 @@ def add_webhook(
 
     # Update user model
     current_user.webhook_urls = webhook_urls
+    flag_modified(current_user, "webhook_urls")
     db.commit()
     db.refresh(current_user)
 
@@ -160,6 +162,7 @@ def update_webhook(
 
     # Update user model
     current_user.webhook_urls = webhook_urls
+    flag_modified(current_user, "webhook_urls")
     db.commit()
     db.refresh(current_user)
 
@@ -201,6 +204,7 @@ def delete_webhook(
 
     # Update user model
     current_user.webhook_urls = webhook_urls
+    flag_modified(current_user, "webhook_urls")
     db.commit()
     db.refresh(current_user)
 

@@ -172,7 +172,7 @@ class StorageService:
                     # Check file size during upload
                     if file_size > max_size:
                         f.close()
-                        file_path.unlink(missing_ok=True)
+                        self.delete_project_directory(user_id, project_id)
                         raise HTTPException(
                             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                             detail=f"File size exceeds maximum limit of {max_size // (1024*1024)}MB",
@@ -180,13 +180,20 @@ class StorageService:
 
                     if remaining_quota_bytes is not None and file_size > remaining_quota_bytes:
                         f.close()
-                        file_path.unlink(missing_ok=True)
+                        self.delete_project_directory(user_id, project_id)
                         raise HTTPException(
                             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                             detail="Upload would exceed user storage quota",
                         )
 
                     f.write(chunk)
+
+            if file_size == 0:
+                self.delete_project_directory(user_id, project_id)
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Uploaded file cannot be empty",
+                )
 
             logger.info(
                 f"File saved successfully: {file_path} (size: {file_size} bytes)"
@@ -197,8 +204,7 @@ class StorageService:
             raise
         except Exception as e:
             # Clean up on error
-            if file_path.exists():
-                file_path.unlink(missing_ok=True)
+            self.delete_project_directory(user_id, project_id)
             logger.error(f"Error saving file: {e}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

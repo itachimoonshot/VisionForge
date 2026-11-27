@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from fastapi.responses import FileResponse, PlainTextResponse
 from starlette.background import BackgroundTask
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from loguru import logger
 
 from app.api.deps import get_db, get_current_active_user
@@ -342,7 +343,7 @@ def export_model(
         # Create temporary trainer for export functionality
         trainer = YOLOTrainer(
             config=None,  # Not needed for export
-            output_dir=Path(result_data.get("output_dir", "models")),
+            output_dir=Path(result_data.get("output_dir") or "models"),
         )
 
         # Build export arguments
@@ -371,6 +372,7 @@ def export_model(
         exports_map[export_request.format] = str(export_path)
         updated_metrics["exports"] = exports_map
         job.metrics_json = updated_metrics
+        flag_modified(job, "metrics_json")
         db.commit()
 
         logger.info(f"Model exported successfully to {export_path}")
@@ -458,7 +460,7 @@ def download_exported_model(
             exported_file = candidate
 
     if exported_file is None:
-        output_dir = Path(result_data.get("output_dir", "models"))
+        output_dir = Path(result_data.get("output_dir") or "models")
         runs_dir = output_dir / "runs"
         if not runs_dir.exists():
             raise HTTPException(
@@ -473,6 +475,12 @@ def download_exported_model(
                 detail=f"No exported {fmt} model found. Please export first.",
             )
         exported_file = max(exported_files, key=lambda p: p.stat().st_mtime)
+
+    # If a TFLite export recorded a saved_model directory, serve the .tflite binary inside it
+    if fmt == "tflite" and exported_file.is_dir():
+        tflite_candidates = sorted(exported_file.rglob("*.tflite"))
+        if tflite_candidates:
+            exported_file = tflite_candidates[0]
 
     # CoreML (.mlpackage) is a directory bundle — zip it on the fly and clean up after send
     if exported_file.is_dir():

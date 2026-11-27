@@ -50,9 +50,11 @@ class BlenderRunner:
         self,
         blender_path: str = DEFAULT_BLENDER_PATH,
         progress_callback: Optional[Callable[[int], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ):
         self.blender_path = blender_path
         self.progress_callback = progress_callback
+        self.cancel_check = cancel_check
 
         if not os.path.exists(blender_path):
             logger.warning(f"Blender not found at {blender_path}")
@@ -306,35 +308,56 @@ class BlenderRunner:
             output_lines   = []
             images_written = 0
 
-            for line in process.stdout:
-                output_lines.append(line)
-                logger.debug(f"Blender: {line.rstrip()}")
+            try:
+                for line in process.stdout:
+                    output_lines.append(line)
+                    logger.debug(f"Blender: {line.rstrip()}")
 
-                # "Rendering image N/M" — legacy script format
-                m = re.search(r"Rendering image (\d+)/(\d+)", line)
-                if m:
-                    current = int(m.group(1))
-                    total   = int(m.group(2))
-                    images_written = current
-                    if self.progress_callback:
-                        self.progress_callback(int(current / total * 100))
+                    if self.cancel_check and self.cancel_check():
+                        logger.info("Render job cancelled; terminating Blender subprocess")
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=5)
+                        return BlenderExecutionResult(
+                            success=False,
+                            output_dir=output_dir,
+                            images_generated=images_written,
+                            labels_generated=0,
+                            error_message="Job cancelled",
+                            blender_log="".join(output_lines[-100:]),
+                        )
 
-                # "Rendering image N/M" — generic STEP script format
-                m2 = re.search(r"Rendering image (\d+)/(\d+)", line)
-                if not m2:
-                    # Generic script prints "Rendering image N/M  annotations=..."
-                    m2 = re.search(r"render\s+(\d+)/(\d+)", line, re.IGNORECASE)
-                if m2 and not m:
-                    current = int(m2.group(1))
-                    total   = int(m2.group(2))
-                    images_written = current
-                    if self.progress_callback:
-                        self.progress_callback(int(current / total * 100))
+                    # "Rendering image N/M" — legacy script format
+                    m = re.search(r"Rendering image (\d+)/(\d+)", line)
+                    if m:
+                        current = int(m.group(1))
+                        total   = int(m.group(2))
+                        images_written = current
+                        if self.progress_callback:
+                            self.progress_callback(int(current / total * 100))
 
-                if "Rendering complete" in line or "VisionForge" in line and "Done" in line:
-                    logger.info("Blender rendering completed")
+                    # "Rendering image N/M" — generic STEP script format
+                    m2 = re.search(r"Rendering image (\d+)/(\d+)", line)
+                    if not m2:
+                        # Generic script prints "Rendering image N/M  annotations=..."
+                        m2 = re.search(r"render\s+(\d+)/(\d+)", line, re.IGNORECASE)
+                    if m2 and not m:
+                        current = int(m2.group(1))
+                        total   = int(m2.group(2))
+                        images_written = current
+                        if self.progress_callback:
+                            self.progress_callback(int(current / total * 100))
 
-            return_code = process.wait()
+                    if "Rendering complete" in line or "VisionForge" in line and "Done" in line:
+                        logger.info("Blender rendering completed")
+
+                return_code = process.wait()
+            finally:
+                if process.stdout is not None:
+                    process.stdout.close()
 
             if return_code != 0:
                 log_tail = "".join(output_lines[-100:])

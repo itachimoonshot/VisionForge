@@ -15,6 +15,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy import func
 from loguru import logger
 import math
@@ -312,6 +313,7 @@ def update_project(
         metadata = dict(project.metadata_json or {})
         metadata["class_map"] = project_update.class_map
         project.metadata_json = metadata
+        flag_modified(project, "metadata_json")
 
     db.commit()
     db.refresh(project)

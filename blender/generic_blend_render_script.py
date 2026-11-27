@@ -117,10 +117,13 @@ SKIP_MESH_NAMES = frozenset({"Plane", "Background"})
 
 
 def list_mesh_objects():
-    return [
+    filtered = [
         obj for obj in bpy.data.objects
         if obj.type == "MESH" and obj.name not in SKIP_MESH_NAMES
     ]
+    if filtered:
+        return filtered
+    return [obj for obj in bpy.data.objects if obj.type == "MESH"]
 
 
 def is_desk_scene(mesh_names):
@@ -205,15 +208,53 @@ def setup_eevee():
         pass
 
 
-def randomize_camera(cam):
+def scene_bounding_sphere(objects):
+    """Compute world-space center and bounding-sphere radius for a set of mesh objects."""
+    pts = []
+    for obj in objects:
+        for corner in obj.bound_box:
+            pts.append(obj.matrix_world @ Vector(corner))
+    if not pts:
+        return Vector((0.0, 0.0, 0.0)), 1.0
+    mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    center = (mn + mx) * 0.5
+    radius = max(((p - center).length for p in pts), default=1.0)
+    return center, max(radius, 0.1)
+
+
+def compute_orbit_distance_range(cam, scene, radius, min_fill=0.40, max_fill=0.72):
+    """Compute camera orbit distance range from FOV so objects stay inside the frame."""
+    lens = max(float(cam.data.lens), 1.0)
+    sensor_w = float(getattr(cam.data, "sensor_width", 36.0))
+    aspect = float(scene.render.resolution_x) / max(float(scene.render.resolution_y), 1.0)
+    if aspect >= 1.0:
+        eff_w = sensor_w
+        eff_h = sensor_w / aspect
+    else:
+        eff_h = sensor_w
+        eff_w = sensor_w * aspect
+    tan_half = (min(eff_w, eff_h) * 0.5) / lens
+    safe_radius = max(float(radius), 0.1)
+    r_min = safe_radius / (max_fill * tan_half)
+    r_max = safe_radius / (min_fill * tan_half)
+    cam.data.clip_start = min(cam.data.clip_start, max(0.01, r_min * 0.05))
+    cam.data.clip_end = max(cam.data.clip_end, r_max * 4.0)
+    return (r_min, r_max)
+
+
+def randomize_camera(cam, target=None, r_range=(6.0, 10.0)):
+    look_at = target if target is not None else Vector((0.0, 0.0, 0.0))
     elev = math.radians(random.uniform(20.0, 70.0))
     azim = random.uniform(0.0, 2.0 * math.pi)
-    r = random.uniform(3.5, 6.0)
-    x = r * math.cos(elev) * math.cos(azim)
-    y = r * math.cos(elev) * math.sin(azim)
-    z = r * math.sin(elev)
-    cam.location = (x, y, z)
-    direction = -Vector((x, y, z))
+    r = random.uniform(*r_range)
+    offset = Vector((
+        r * math.cos(elev) * math.cos(azim),
+        r * math.cos(elev) * math.sin(azim),
+        r * math.sin(elev),
+    ))
+    cam.location = look_at + offset
+    direction = look_at - cam.location
     cam.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 
 
@@ -293,11 +334,14 @@ def main():
 
     # Desk preset ships with its own tuned rig; randomize camera/lights for auto and metadata scenes
     use_camera_randomisation = source != "desk_preset"
+    target_objs = [obj for obj, _ in annotated] or meshes
+    scene_center, scene_radius = scene_bounding_sphere(target_objs)
+    cam_r_range = compute_orbit_distance_range(cam, scene, scene_radius)
 
     total_annotations = 0
     for i in range(NUM_RENDERS):
         if use_camera_randomisation:
-            randomize_camera(cam)
+            randomize_camera(cam, target=scene_center, r_range=cam_r_range)
             randomize_lights(base_lights)
 
         img_path = OUTPUT_DIR / f"render_{i:04d}.png"
