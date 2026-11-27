@@ -1,3 +1,5 @@
+import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yolo_vision_app/services/yolo_service.dart';
 
@@ -139,6 +141,41 @@ void main() {
       expect(YoloService.calculateIoU(a, a), closeTo(1.0, 1e-6));
       expect(YoloService.calculateIoU(a, disjoint), 0.0);
       expect(YoloService.calculateIoU(zero, zero), 0.0);
+    });
+
+    test('computeAndroidRotationDegrees maps back and front sensors accurately', () {
+      expect(
+        YoloService.computeAndroidRotationDegrees(
+          sensorOrientation: 90,
+          deviceOrientation: DeviceOrientation.portraitUp,
+          lensDirection: CameraLensDirection.back,
+        ),
+        90,
+      );
+      expect(
+        YoloService.computeAndroidRotationDegrees(
+          sensorOrientation: 90,
+          deviceOrientation: DeviceOrientation.landscapeLeft,
+          lensDirection: CameraLensDirection.back,
+        ),
+        0,
+      );
+      expect(
+        YoloService.computeAndroidRotationDegrees(
+          sensorOrientation: 270,
+          deviceOrientation: DeviceOrientation.portraitUp,
+          lensDirection: CameraLensDirection.front,
+        ),
+        270,
+      );
+      expect(
+        YoloService.computeAndroidRotationDegrees(
+          sensorOrientation: 270,
+          deviceOrientation: DeviceOrientation.landscapeLeft,
+          lensDirection: CameraLensDirection.front,
+        ),
+        0,
+      );
     });
   });
 }

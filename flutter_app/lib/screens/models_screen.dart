@@ -102,17 +102,21 @@ class ModelsScreenState extends State<ModelsScreen> {
   }
 
   Future<void> _scanDownloadedModels(List<Map<String, dynamic>> models) async {
-    final docs = await getApplicationDocumentsDirectory();
-    final found = <String>{};
-    for (final m in models) {
-      final id = m['id']?.toString() ?? '';
-      if (id.isEmpty) continue;
-      if (File('${docs.path}/models/$id/model.tflite').existsSync()) {
-        found.add(id);
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final found = <String>{};
+      for (final m in models) {
+        final id = m['id']?.toString() ?? '';
+        if (id.isEmpty) continue;
+        if (File('${docs.path}/models/$id/model.tflite').existsSync()) {
+          found.add(id);
+        }
       }
+      if (!mounted) return;
+      setState(() => _downloadedIds = found);
+    } catch (_) {
+      // Non-fatal: still display remote models if local storage scan is unavailable.
     }
-    if (!mounted) return;
-    setState(() => _downloadedIds = found);
   }
 
   Future<void> _loadModels() async {
@@ -392,22 +396,26 @@ class ModelsScreenState extends State<ModelsScreen> {
                       )
                     : _models.isEmpty
                         ? Center(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(
-                                  Icons.cloud_off,
-                                  size: 64,
-                                  color: scheme.outline,
-                                ),
-                                const SizedBox(height: 16),
-                                const Text('No trained models yet'),
-                                const SizedBox(height: 8),
-                                Text(
-                                  'Start a training job in a project to create a model.',
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                              ],
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(
+                                    Icons.cloud_off,
+                                    size: 64,
+                                    color: scheme.outline,
+                                  ),
+                                  const SizedBox(height: 16),
+                                  const Text('No trained models yet'),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    'Start a training job in a project to create a model.',
+                                    textAlign: TextAlign.center,
+                                    style: Theme.of(context).textTheme.bodySmall,
+                                  ),
+                                ],
+                              ),
                             ),
                           )
                         : RefreshIndicator(
@@ -537,33 +545,38 @@ class ModelsScreenState extends State<ModelsScreen> {
                                         },
                                         trailing: isDownloading
                                             ? SizedBox(
-                                                width: 64,
-                                                child: Column(
-                                                  mainAxisAlignment:
-                                                      MainAxisAlignment.center,
-                                                  children: [
-                                                    SizedBox(
-                                                      width: 24,
-                                                      height: 24,
-                                                      child:
-                                                          CircularProgressIndicator(
-                                                        strokeWidth: 2.5,
-                                                        value: progress > 0
-                                                            ? progress
-                                                            : null,
+                                                width: 60,
+                                                child: FittedBox(
+                                                  fit: BoxFit.scaleDown,
+                                                  child: Column(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    mainAxisAlignment:
+                                                        MainAxisAlignment.center,
+                                                    children: [
+                                                      SizedBox(
+                                                        width: 22,
+                                                        height: 22,
+                                                        child:
+                                                            CircularProgressIndicator(
+                                                          strokeWidth: 2.5,
+                                                          value: progress > 0
+                                                              ? progress
+                                                              : null,
+                                                        ),
                                                       ),
-                                                    ),
-                                                    const SizedBox(height: 4),
-                                                    Text(
-                                                      downloadStage ==
-                                                              'exporting'
-                                                          ? 'Export…'
-                                                          : '${(progress * 100).toInt()}%',
-                                                      style: const TextStyle(
-                                                        fontSize: 10,
+                                                      const SizedBox(height: 3),
+                                                      Text(
+                                                        downloadStage ==
+                                                                'exporting'
+                                                            ? 'Export…'
+                                                            : '${(progress * 100).toInt()}%',
+                                                        style: const TextStyle(
+                                                          fontSize: 10,
+                                                        ),
                                                       ),
-                                                    ),
-                                                  ],
+                                                    ],
+                                                  ),
                                                 ),
                                               )
                                             : Row(

@@ -19,7 +19,7 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
   final ApiService _apiService = ApiService();
   final JobStreamService _jobStreamService = JobStreamService();
 
-  List<dynamic> _jobs = [];
+  List<Map<String, dynamic>> _jobs = [];
   bool _isLoading = true;
   String? _error;
   Timer? _fallbackPollTimer;
@@ -65,10 +65,13 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
       }
 
       final jobs = await _apiService.getTrainingJobs(token);
+      final normalized = jobs
+          .map((j) => Map<String, dynamic>.from(j as Map))
+          .toList();
 
       if (mounted) {
         setState(() {
-          _jobs = jobs;
+          _jobs = normalized;
           _isLoading = false;
           _error = null;
         });
@@ -113,7 +116,7 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
     final subscription =
         _jobStreamService.streamJobProgress(jobId, token).listen(
               _handleProgressEvent,
-              onError: (_) => _handleSseDisconnect(jobId),
+              onError: (err) => _handleSseDisconnect(jobId, err),
               onDone: () {
                 _sseSubscriptions.remove(jobId);
                 if (_sseFailedJobs.contains(jobId)) return;
@@ -132,7 +135,7 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
       final index = _jobs.indexWhere((job) => job['id'].toString() == event.id);
       if (index == -1) return;
 
-      final current = Map<String, dynamic>.from(_jobs[index] as Map);
+      final current = Map<String, dynamic>.from(_jobs[index]);
       current['status'] = event.status;
       current['progress'] = event.progress;
       if (event.stage != null) {
@@ -154,8 +157,12 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
     }
   }
 
-  void _handleSseDisconnect(String jobId) {
+  Future<void> _handleSseDisconnect(String jobId, Object? err) async {
     _sseSubscriptions.remove(jobId)?.cancel();
+    if (err is ApiException && err.statusCode == 401 && mounted) {
+      await Provider.of<AuthProvider>(context, listen: false)
+          .refreshAccessToken();
+    }
     _sseFailedJobs.add(jobId);
     _updateFallbackPolling();
 
@@ -165,10 +172,13 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
       final retryToken = authProvider.accessToken;
       if (retryToken == null) return;
 
-      final job = _jobs.cast<Map<String, dynamic>?>().firstWhere(
-            (j) => j?['id'].toString() == jobId,
-            orElse: () => null,
-          );
+      Map<String, dynamic>? job;
+      for (final item in _jobs) {
+        if (item['id'].toString() == jobId) {
+          job = item;
+          break;
+        }
+      }
       if (job != null && JobProgressEvent.isActiveStatus(_jobStatus(job))) {
         _sseFailedJobs.remove(jobId);
         _startSseStream(jobId, retryToken);
@@ -384,8 +394,7 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
                         padding: const EdgeInsets.all(16),
                         itemCount: _jobs.length,
                         itemBuilder: (context, index) {
-                          final job =
-                              Map<String, dynamic>.from(_jobs[index] as Map);
+                          final job = _jobs[index];
                           final jobId = job['id']?.toString() ?? '';
                           final shortId =
                               jobId.length > 8 ? jobId.substring(0, 8) : jobId;

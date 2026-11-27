@@ -41,6 +41,8 @@ class DetectionScreenState extends State<DetectionScreen>
   String? _activeModelPath;
   String? _activeModelName;
   bool _streaming = false;
+  int _initGeneration = 0;
+  YoloService? _pendingDisposeYolo;
 
   @override
   void initState() {
@@ -52,7 +54,9 @@ class DetectionScreenState extends State<DetectionScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused) {
-      pauseDetection();
+      // Stop streaming while backgrounded without clearing _isTabVisible so
+      // returning to the foreground resumes detection when on the Detect tab.
+      _stopStreamOnly();
     } else if (state == AppLifecycleState.resumed && _isTabVisible) {
       resumeDetection();
     }
@@ -79,8 +83,11 @@ class DetectionScreenState extends State<DetectionScreen>
   }
 
   Future<void> reloadActiveModel() async {
+    final gen = ++_initGeneration;
     await _loadDetectionPreferences();
     final path = await _resolveActiveModelPath();
+    if (gen != _initGeneration || !mounted) return;
+
     final targetPreset =
         _highQualityCamera ? ResolutionPreset.high : ResolutionPreset.medium;
 
@@ -93,36 +100,52 @@ class DetectionScreenState extends State<DetectionScreen>
     }
 
     await _teardownCameraAndModel();
+    if (gen != _initGeneration || !mounted) return;
 
-    if (mounted) {
-      setState(() {
-        _isInitialized = false;
-        _error = null;
-        _permissionPermanentlyDenied = false;
-      });
-    }
-    await _initializeCamera(resolvedPath: path);
+    setState(() {
+      _isInitialized = false;
+      _error = null;
+      _permissionPermanentlyDenied = false;
+    });
+    await _initializeCamera(resolvedPath: path, generation: gen);
+  }
+
+  Future<void> _stopStreamOnly() async {
+    if (!_streaming || _cameraController == null) return;
+    try {
+      await _cameraController!.stopImageStream();
+    } catch (_) {}
+    _streaming = false;
   }
 
   Future<void> _teardownCameraAndModel() async {
-    if (_streaming && _cameraController != null) {
-      try {
-        await _cameraController!.stopImageStream();
-      } catch (_) {}
-    }
-    _streaming = false;
-    await _cameraController?.dispose();
+    await _stopStreamOnly();
+    final controller = _cameraController;
     _cameraController = null;
-    _yoloService?.dispose();
+    await controller?.dispose();
+
+    final yolo = _yoloService;
     _yoloService = null;
+    if (yolo != null) {
+      if (_isDetecting) {
+        // Defer closing the native TFLite interpreter until the active frame finishes.
+        _pendingDisposeYolo = yolo;
+      } else {
+        yolo.dispose();
+      }
+    }
   }
 
-  Future<void> _initializeCamera({String? resolvedPath}) async {
+  Future<void> _initializeCamera({
+    String? resolvedPath,
+    int? generation,
+  }) async {
+    final gen = generation ?? _initGeneration;
     try {
       // Request runtime camera permission via permission_handler.
       final permissionStatus = await Permission.camera.request();
+      if (gen != _initGeneration || !mounted) return;
       if (!permissionStatus.isGranted) {
-        if (!mounted) return;
         setState(() {
           _permissionPermanentlyDenied = permissionStatus.isPermanentlyDenied;
           _error = permissionStatus.isPermanentlyDenied
@@ -133,8 +156,8 @@ class DetectionScreenState extends State<DetectionScreen>
       }
 
       _cameras = await availableCameras();
+      if (gen != _initGeneration || !mounted) return;
       if (_cameras == null || _cameras!.isEmpty) {
-        if (!mounted) return;
         setState(() {
           _error = 'No cameras found on this device.';
         });
@@ -142,10 +165,10 @@ class DetectionScreenState extends State<DetectionScreen>
       }
 
       _activeModelPath = resolvedPath ?? await _resolveActiveModelPath();
+      if (gen != _initGeneration || !mounted) return;
       final exists =
           _activeModelPath != null && File(_activeModelPath!).existsSync();
       if (!exists) {
-        if (!mounted) return;
         setState(() {
           _error = 'No active model available.\n'
               'Open the Models tab, download a model, and tap "Set Active".';
@@ -153,30 +176,40 @@ class DetectionScreenState extends State<DetectionScreen>
         return;
       }
 
-      _yoloService = YoloService();
-      await _yoloService!.loadModel(_activeModelPath!);
-
-      final preset =
-          _highQualityCamera ? ResolutionPreset.high : ResolutionPreset.medium;
-      _cameraController = CameraController(
-        _cameras![0],
-        preset,
-        enableAudio: false,
-      );
-
-      await _cameraController!.initialize();
-      if (!mounted) {
-        await _teardownCameraAndModel();
+      final yolo = YoloService();
+      await yolo.loadModel(_activeModelPath!);
+      if (gen != _initGeneration || !mounted) {
+        yolo.dispose();
         return;
       }
 
+      final preset =
+          _highQualityCamera ? ResolutionPreset.high : ResolutionPreset.medium;
+      final controller = CameraController(
+        _cameras![0],
+        preset,
+        enableAudio: false,
+        imageFormatGroup: Platform.isIOS
+            ? ImageFormatGroup.bgra8888
+            : ImageFormatGroup.yuv420,
+      );
+
+      await controller.initialize();
+      if (gen != _initGeneration || !mounted) {
+        yolo.dispose();
+        await controller.dispose();
+        return;
+      }
+
+      _yoloService = yolo;
+      _cameraController = controller;
       _startStream();
       setState(() {
         _isInitialized = true;
         _error = null;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (gen != _initGeneration || !mounted) return;
       setState(() {
         _error = 'Camera initialization failed: $e';
       });
@@ -198,14 +231,11 @@ class DetectionScreenState extends State<DetectionScreen>
     _streaming = true;
   }
 
-  /// Pause camera stream + inference when the Detect tab is offstage or app is backgrounded.
+  /// Pause camera stream + inference when the Detect tab is offstage.
   Future<void> pauseDetection() async {
     _isTabVisible = false;
-    if (!_streaming || _cameraController == null) return;
-    try {
-      await _cameraController!.stopImageStream();
-    } catch (_) {}
-    _streaming = false;
+    _initGeneration++;
+    await _stopStreamOnly();
   }
 
   /// Resume when entering the Detect tab — always checks if the active model
@@ -218,7 +248,8 @@ class DetectionScreenState extends State<DetectionScreen>
   Future<void> _runDetection(CameraImage image) async {
     try {
       final yolo = _yoloService;
-      if (yolo == null || !yolo.isInitialized) return;
+      final controller = _cameraController;
+      if (yolo == null || !yolo.isInitialized || controller == null) return;
 
       final now = DateTime.now();
       int? newFps;
@@ -230,9 +261,18 @@ class DetectionScreenState extends State<DetectionScreen>
       }
       _lastFrameTime = now;
 
+      final rotationDegrees = Platform.isAndroid
+          ? YoloService.computeAndroidRotationDegrees(
+              sensorOrientation: controller.description.sensorOrientation,
+              deviceOrientation: controller.value.deviceOrientation,
+              lensDirection: controller.description.lensDirection,
+            )
+          : 0;
+
       final results = await yolo.detectObjects(
         image,
         confidenceThreshold: _confidenceThreshold,
+        rotationDegrees: rotationDegrees,
       );
 
       if (!mounted) return;
@@ -244,6 +284,11 @@ class DetectionScreenState extends State<DetectionScreen>
       debugPrint('Detection error: $e');
     } finally {
       _isDetecting = false;
+      final deferred = _pendingDisposeYolo;
+      if (deferred != null) {
+        _pendingDisposeYolo = null;
+        deferred.dispose();
+      }
     }
   }
 
@@ -287,7 +332,7 @@ class DetectionScreenState extends State<DetectionScreen>
   Widget _buildError() {
     final scheme = Theme.of(context).colorScheme;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -332,25 +377,22 @@ class DetectionScreenState extends State<DetectionScreen>
 
   Widget _buildDetectionView() {
     final scheme = Theme.of(context).colorScheme;
-    final previewSize = _cameraController!.value.previewSize ?? const Size(640, 480);
 
     return Column(
       children: [
         Expanded(
           child: Stack(
             children: [
+              // CameraPreview handles portrait/landscape aspect ratio internally
+              // and stacks its child with StackFit.expand over the exact preview rect.
               Center(
-                child: AspectRatio(
-                  aspectRatio: _cameraController!.value.aspectRatio,
-                  child: CameraPreview(_cameraController!),
-                ),
-              ),
-              Center(
-                child: AspectRatio(
-                  aspectRatio: _cameraController!.value.aspectRatio,
-                  child: DetectionOverlay(
-                    detections: _detections,
-                    previewSize: Size(previewSize.height, previewSize.width),
+                child: CameraPreview(
+                  _cameraController!,
+                  child: LayoutBuilder(
+                    builder: (_, constraints) => DetectionOverlay(
+                      detections: _detections,
+                      previewSize: constraints.biggest,
+                    ),
                   ),
                 ),
               ),

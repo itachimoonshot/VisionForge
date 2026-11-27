@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -51,7 +53,7 @@ void main() {
       expect(e502.message, 'Failed to load projects (HTTP 502)');
     });
 
-    test('createTrainingJob sends job_type=train, model, imgsz and Bearer', () async {
+    test('createTrainingJob sends job_type=train, canonical yolo11 model, imgsz and Bearer', () async {
       late http.Request captured;
       final client = MockClient((req) async {
         captured = req;
@@ -62,7 +64,6 @@ void main() {
       final res = await api.createTrainingJob(
         'my-token',
         projectId: 'proj-1',
-        model: 'yolov8s',
         epochs: 30,
         batchSize: 8,
         imgsz: 320,
@@ -72,7 +73,7 @@ void main() {
       expect(captured.headers['Authorization'], 'Bearer my-token');
       final body = jsonDecode(captured.body) as Map<String, dynamic>;
       expect(body['job_type'], 'train');
-      expect(body['config']['model'], 'yolov8s');
+      expect(body['config']['model'], 'yolo11n-seg.pt');
       expect(body['config']['imgsz'], 320);
       expect(body['config'].containsKey('device'), isFalse);
       api.dispose();
@@ -137,6 +138,71 @@ void main() {
       expect(projectCalls, 2);
       expect(projects.length, 1);
       expect(projects.first['name'], 'Bracket');
+      api.dispose();
+    });
+
+    test('downloadModelLabels converts 404 after 401 refresh into false (no raw DioException)', () async {
+      int calls = 0;
+      final dio = Dio();
+      dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) {
+            calls++;
+            if (calls == 1) {
+              handler.reject(
+                DioException(
+                  requestOptions: options,
+                  response: Response(
+                    requestOptions: options,
+                    statusCode: 401,
+                    data: ResponseBody.fromString('{"detail":"Expired"}', 401),
+                  ),
+                  type: DioExceptionType.badResponse,
+                ),
+              );
+              return;
+            }
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                response: Response(
+                  requestOptions: options,
+                  statusCode: 404,
+                  data: ResponseBody.fromString('{"detail":"No labels"}', 404),
+                ),
+                type: DioExceptionType.badResponse,
+              ),
+            );
+          },
+        ),
+      );
+
+      final api = ApiService.forTesting(
+        dio: dio,
+        onTokenRefresh: () async => AuthToken(
+          accessToken: 'fresh',
+          refreshToken: 'ref',
+        ),
+      );
+      final tmp = File('${Directory.systemTemp.path}/vf_labels_test.txt');
+      final hasLabels = await api.downloadModelLabels('expired', 'm-1', tmp.path);
+      expect(hasLabels, isFalse);
+      expect(calls, 2);
+      api.dispose();
+    });
+
+    test('wraps TimeoutException into user-friendly ApiException', () async {
+      final client = MockClient((req) async {
+        throw TimeoutException('Timed out');
+      });
+      final api = ApiService.forTesting(client: client);
+      await expectLater(
+        api.getProjects('tok'),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.message, 'message', contains('timed out')),
+        ),
+      );
       api.dispose();
     });
   });

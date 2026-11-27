@@ -49,10 +49,24 @@ class ApiConfig {
     var trimmed = url.trim();
     if (trimmed.isEmpty) return null;
 
+    if (!trimmed.contains('://')) {
+      trimmed = 'http://$trimmed';
+    }
+
     while (trimmed.endsWith('/')) {
       trimmed = trimmed.substring(0, trimmed.length - 1);
     }
     return trimmed.isEmpty ? null : trimmed;
+  }
+
+  /// Returns true if [url] parses as an HTTP(S) URI with a non-empty host.
+  static bool isValidBaseUrl(String? url) {
+    final normalized = normalizeBaseUrl(url);
+    if (normalized == null) return false;
+    final uri = Uri.tryParse(normalized);
+    if (uri == null) return false;
+    return (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty;
   }
 
   static const String apiPrefix = '/api/v1';

@@ -348,18 +348,47 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
             const SizedBox(height: 20),
 
             Card(
-              child: ListTile(
-                leading: const Icon(Icons.image, color: Colors.green),
-                title: Text(
-                  _testImagePath != null
-                      ? _testImagePath!.split(Platform.pathSeparator).last
-                      : 'No test image selected',
-                ),
-                subtitle: const Text('Pick an image to run inference on'),
-                trailing: FilledButton.tonalIcon(
-                  onPressed: _selectTestImage,
-                  icon: const Icon(Icons.folder_open, size: 18),
-                  label: const Text('Browse'),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Row(
+                  children: [
+                    const Icon(Icons.image, color: Colors.green),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _testImagePath != null
+                                ? _testImagePath!
+                                    .split(Platform.pathSeparator)
+                                    .last
+                                : 'No test image selected',
+                            style: Theme.of(context).textTheme.titleSmall,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Pick an image to run inference on',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                      ),
+                      onPressed: _selectTestImage,
+                      icon: const Icon(Icons.folder_open, size: 18),
+                      label: const Text('Browse'),
+                    ),
+                  ],
                 ),
               ),
             ),

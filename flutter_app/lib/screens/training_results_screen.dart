@@ -461,17 +461,37 @@ class _TrainingResultsScreenState extends State<TrainingResultsScreen> {
             children: [
               Expanded(
                 child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 14,
+                    ),
+                  ),
                   onPressed: _isDownloading ? null : _downloadBestModel,
-                  icon: const Icon(Icons.download),
-                  label: const Text('Download TFLite'),
+                  icon: const Icon(Icons.download, size: 18),
+                  label: const Text(
+                    'Download TFLite',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
               const SizedBox(width: 12),
               Expanded(
                 child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 14,
+                    ),
+                  ),
                   onPressed: _copySummary,
-                  icon: const Icon(Icons.copy),
-                  label: const Text('Copy Summary'),
+                  icon: const Icon(Icons.copy, size: 18),
+                  label: const Text(
+                    'Copy Summary',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
             ],

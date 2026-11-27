@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 import 'package:tflite_flutter/tflite_flutter.dart';
 
@@ -108,6 +109,11 @@ class YoloService {
     List<String>? labels,
   }) async {
     try {
+      // Close any previously loaded interpreter to avoid leaking native memory.
+      _interpreter?.close();
+      _interpreter = null;
+      _isInitialized = false;
+
       final options = InterpreterOptions()
         ..threads = Platform.numberOfProcessors.clamp(2, 4);
       _interpreter = Interpreter.fromFile(File(modelPath), options: options);
@@ -163,14 +169,38 @@ class YoloService {
     return initialize(modelPath: modelPath, labels: labels);
   }
 
+  /// Compute clockwise rotation degrees needed on Android so raw sensor frames
+  /// match the upright [CameraPreview] orientation.
+  ///
+  /// On iOS, `camera_avfoundation` already orients BGRA frames via
+  /// `AVCaptureConnection.videoOrientation`, so callers should pass `0`.
+  static int computeAndroidRotationDegrees({
+    required int sensorOrientation,
+    required DeviceOrientation deviceOrientation,
+    required CameraLensDirection lensDirection,
+  }) {
+    final deviceDegrees = switch (deviceOrientation) {
+      DeviceOrientation.portraitUp => 0,
+      DeviceOrientation.landscapeLeft => 90,
+      DeviceOrientation.portraitDown => 180,
+      DeviceOrientation.landscapeRight => 270,
+    };
+    if (lensDirection == CameraLensDirection.front) {
+      return (sensorOrientation + deviceDegrees) % 360;
+    }
+    return (sensorOrientation - deviceDegrees + 360) % 360;
+  }
+
   /// Alias for [detectFromCamera].
   Future<List<DetectionResult>> detectObjects(
     CameraImage cameraImage, {
     double? confidenceThreshold,
+    int rotationDegrees = 0,
   }) {
     return detectFromCamera(
       cameraImage,
       confidenceThreshold: confidenceThreshold,
+      rotationDegrees: rotationDegrees,
     );
   }
 
@@ -178,14 +208,20 @@ class YoloService {
   Future<List<DetectionResult>> detectFromCamera(
     CameraImage cameraImage, {
     double? confidenceThreshold,
+    int rotationDegrees = 0,
   }) async {
     if (!_isInitialized || _interpreter == null) {
       throw Exception('YOLO model not initialized');
     }
 
     try {
-      final image = _convertCameraImage(cameraImage);
+      var image = _convertCameraImage(cameraImage);
       if (image == null) return [];
+
+      final normalizedRotation = ((rotationDegrees % 360) + 360) % 360;
+      if (normalizedRotation != 0) {
+        image = img.copyRotate(image, angle: normalizedRotation);
+      }
 
       final resized = img.copyResize(
         image,
@@ -255,20 +291,25 @@ class YoloService {
   }
 
   /// Convert YUV420 to RGB while respecting `planes[0].bytesPerRow` stride
-  /// padding on Android devices.
+  /// padding on Android devices (and handling 2-plane NV12/NV21 buffers safely).
   img.Image _convertYUV420ToImage(CameraImage cameraImage) {
     final int width = cameraImage.width;
     final int height = cameraImage.height;
     final img.Image image = img.Image(width: width, height: height);
 
+    if (cameraImage.planes.length < 2) {
+      return image;
+    }
+
     final yPlane = cameraImage.planes[0];
     final uPlane = cameraImage.planes[1];
-    final vPlane = cameraImage.planes[2];
+    final bool hasThirdPlane = cameraImage.planes.length >= 3;
+    final vPlane = hasThirdPlane ? cameraImage.planes[2] : uPlane;
 
     final int yRowStride = yPlane.bytesPerRow;
     final int yPixelStride = yPlane.bytesPerPixel ?? 1;
     final int uvRowStride = uPlane.bytesPerRow;
-    final int uvPixelStride = uPlane.bytesPerPixel ?? 1;
+    final int uvPixelStride = uPlane.bytesPerPixel ?? (hasThirdPlane ? 1 : 2);
     final int yLen = yPlane.bytes.length;
     final int uLen = uPlane.bytes.length;
     final int vLen = vPlane.bytes.length;
@@ -279,14 +320,15 @@ class YoloService {
       for (int x = 0; x < width; x++) {
         final int yIndex = yRowOffset + x * yPixelStride;
         final int uvIndex = uvRowOffset + (x >> 1) * uvPixelStride;
+        final int vIndex = hasThirdPlane ? uvIndex : uvIndex + 1;
 
-        if (yIndex >= yLen || uvIndex >= uLen || uvIndex >= vLen) {
+        if (yIndex >= yLen || uvIndex >= uLen || vIndex >= vLen) {
           continue;
         }
 
         final yp = yPlane.bytes[yIndex];
         final up = uPlane.bytes[uvIndex];
-        final vp = vPlane.bytes[uvIndex];
+        final vp = vPlane.bytes[vIndex];
 
         final int r = (yp + vp * 1436 / 1024 - 179).round().clamp(0, 255);
         final int g = (yp - up * 46549 / 131072 + 44 - vp * 93604 / 131072 + 91)
@@ -302,11 +344,14 @@ class YoloService {
   }
 
   img.Image _convertBGRA8888ToImage(CameraImage cameraImage) {
+    final plane = cameraImage.planes[0];
     return img.Image.fromBytes(
       width: cameraImage.width,
       height: cameraImage.height,
-      bytes: cameraImage.planes[0].bytes.buffer,
-      rowStride: cameraImage.planes[0].bytesPerRow,
+      bytes: plane.bytes.buffer,
+      bytesOffset: plane.bytes.offsetInBytes,
+      numChannels: 4,
+      rowStride: plane.bytesPerRow,
       order: img.ChannelOrder.bgra,
     );
   }

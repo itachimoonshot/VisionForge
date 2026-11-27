@@ -291,18 +291,23 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
 
   Widget _resolutionRow() {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: AppTheme.s1),
-      child: Row(
+      padding: const EdgeInsets.symmetric(vertical: AppTheme.s2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Expanded(child: Text('Resolution')),
-          SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(value: 640, label: Text('640')),
-              ButtonSegment(value: 960, label: Text('960')),
-              ButtonSegment(value: 1280, label: Text('1280')),
-            ],
-            selected: {_resolution},
-            onSelectionChanged: (s) => setState(() => _resolution = s.first),
+          const Text('Resolution'),
+          const SizedBox(height: AppTheme.s2),
+          SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<int>(
+              segments: const [
+                ButtonSegment(value: 640, label: Text('640')),
+                ButtonSegment(value: 960, label: Text('960')),
+                ButtonSegment(value: 1280, label: Text('1280')),
+              ],
+              selected: {_resolution},
+              onSelectionChanged: (s) => setState(() => _resolution = s.first),
+            ),
           ),
         ],
       ),

@@ -60,7 +60,7 @@ dependencies:
   path_provider: ^2.1.1
 
   # File picker for selecting files
-  file_picker: ^6.1.1
+  file_picker: ^10.1.2
 
   # Permission handler
   permission_handler: ^11.1.0

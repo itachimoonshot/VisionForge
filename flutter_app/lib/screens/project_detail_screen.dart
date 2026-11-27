@@ -45,7 +45,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
   int _samples = 32;
   int _epochs = 50;
   int _imgsz = 320;
-  String _modelSize = 'yolov8n';
+  String _modelSize = 'yolo11n-seg.pt';
 
   @override
   void initState() {
@@ -125,7 +125,10 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
         }
         if (classMap['object_to_class'] is Map) {
           objToClass = (classMap['object_to_class'] as Map).map(
-            (k, v) => MapEntry(k.toString(), (v as num).toInt()),
+            (k, v) => MapEntry(
+              k.toString(),
+              v is num ? v.toInt() : (int.tryParse(v.toString()) ?? 0),
+            ),
           );
         }
       }
@@ -476,6 +479,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
   }
 
   Future<void> _editProjectMetadata() async {
+    final formKey = GlobalKey<FormState>();
     final nameCtrl = TextEditingController(text: _project.name);
     final descCtrl = TextEditingController(text: _project.description ?? '');
 
@@ -483,20 +487,27 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Edit Project'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(labelText: 'Project Name'),
+        content: SingleChildScrollView(
+          child: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(labelText: 'Project Name'),
+                  validator: (v) =>
+                      (v == null || v.trim().isEmpty) ? 'Enter a project name' : null,
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: descCtrl,
+                  decoration: const InputDecoration(labelText: 'Description'),
+                  maxLines: 3,
+                ),
+              ],
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: descCtrl,
-              decoration: const InputDecoration(labelText: 'Description'),
-              maxLines: 3,
-            ),
-          ],
+          ),
         ),
         actions: [
           TextButton(
@@ -504,7 +515,11 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
+            onPressed: () {
+              if (formKey.currentState!.validate()) {
+                Navigator.pop(ctx, true);
+              }
+            },
             child: const Text('Save'),
           ),
         ],
@@ -597,7 +612,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
       isScrollControlled: true,
       showDragHandle: true,
       builder: (_) => StatefulBuilder(
-        builder: (ctx, setSheet) => Padding(
+        builder: (ctx, setSheet) => SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(
             AppTheme.s4,
             0,
@@ -673,7 +688,7 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
       isScrollControlled: true,
       showDragHandle: true,
       builder: (_) => StatefulBuilder(
-        builder: (ctx, setSheet) => Padding(
+        builder: (ctx, setSheet) => SingleChildScrollView(
           padding: EdgeInsets.fromLTRB(
             AppTheme.s4,
             0,
@@ -690,19 +705,33 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
               ),
               const SizedBox(height: AppTheme.s4),
               Padding(
-                padding: const EdgeInsets.only(bottom: AppTheme.s2),
-                child: Row(
+                padding: const EdgeInsets.only(bottom: AppTheme.s3),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Expanded(child: Text('Model')),
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(value: 'yolov8n', label: Text('Nano')),
-                        ButtonSegment(value: 'yolov8s', label: Text('Small')),
-                        ButtonSegment(value: 'yolov8m', label: Text('Med')),
-                      ],
-                      selected: {_modelSize},
-                      onSelectionChanged: (s) =>
-                          setSheet(() => _modelSize = s.first),
+                    const Text('Model'),
+                    const SizedBox(height: AppTheme.s2),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<String>(
+                        segments: const [
+                          ButtonSegment(
+                            value: 'yolo11n-seg.pt',
+                            label: Text('Nano'),
+                          ),
+                          ButtonSegment(
+                            value: 'yolo11s-seg.pt',
+                            label: Text('Small'),
+                          ),
+                          ButtonSegment(
+                            value: 'yolo11m-seg.pt',
+                            label: Text('Med'),
+                          ),
+                        ],
+                        selected: {_modelSize},
+                        onSelectionChanged: (s) =>
+                            setSheet(() => _modelSize = s.first),
+                      ),
                     ),
                   ],
                 ),
@@ -799,15 +828,20 @@ class _ProjectDetailScreenState extends State<ProjectDetailScreen> {
   ) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: AppTheme.s2),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(child: Text(label)),
-          SegmentedButton<int>(
-            segments: options
-                .map((o) => ButtonSegment(value: o, label: Text('$o')))
-                .toList(),
-            selected: {value},
-            onSelectionChanged: (s) => onChanged(s.first),
+          Text(label),
+          const SizedBox(height: AppTheme.s2),
+          SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<int>(
+              segments: options
+                  .map((o) => ButtonSegment(value: o, label: Text('$o')))
+                  .toList(),
+              selected: {value},
+              onSelectionChanged: (s) => onChanged(s.first),
+            ),
           ),
         ],
       ),

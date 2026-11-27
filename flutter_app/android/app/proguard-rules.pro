@@ -7,6 +7,7 @@
 -keep class io.flutter.view.** { *; }
 -keep class io.flutter.** { *; }
 -keep class io.flutter.plugins.** { *; }
+-dontwarn com.google.android.play.core.**
 
 # Keep TensorFlow Lite Java / JNI bindings (tflite_flutter)
 -keep class org.tensorflow.lite.** { *; }

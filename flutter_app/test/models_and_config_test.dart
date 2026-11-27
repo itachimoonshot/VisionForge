@@ -35,6 +35,17 @@ void main() {
       expect(ApiConfig.overrideBaseUrl, isNull);
       expect(ApiConfig.baseUrl, ApiConfig.defaultBaseUrl);
     });
+
+    test('auto-prepends http scheme and validates URLs', () {
+      expect(
+        ApiConfig.normalizeBaseUrl('192.168.0.187:8002/'),
+        'http://192.168.0.187:8002',
+      );
+      expect(ApiConfig.isValidBaseUrl('192.168.0.187:8002'), isTrue);
+      expect(ApiConfig.isValidBaseUrl('https://api.visionforge.dev'), isTrue);
+      expect(ApiConfig.isValidBaseUrl('ftp://invalid.host'), isFalse);
+      expect(ApiConfig.isValidBaseUrl('   '), isFalse);
+    });
   });
 
   group('Models serialization', () {

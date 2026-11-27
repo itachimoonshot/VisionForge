@@ -111,7 +111,7 @@ SPEC CHECKSUMS:
   camera_avfoundation: 5675ca25298b6f81fa0a325188e7df62cc217741
   DKImagePickerController: 946cec48c7873164274ecc4624d19e3da4c1ef3c
   DKPhotoGallery: b3834fecb755ee09a593d7c9e389d8b5d6deed60
-  file_picker: 07c75322ede1d47ec9bb4ac82b27c94d3598251a
+  file_picker: a0560bc09d61de87f12d246fc47d2119e6ef37be
   Flutter: cabc95a1d2626b1b06e7179b784ebcf0c0cde467
   path_provider_foundation: bb55f6dbba17d0dccd6737fe6f7f34fbd0376880
   permission_handler_apple: 4ed2196e43d0651e8ff7ca3483a069d469701f2d
@@ -122,6 +122,6 @@ SPEC CHECKSUMS:
   TensorFlowLiteSwift: 25a3ae15fdf2ece5d3400b05f82b48ae75e13513
   tflite_flutter: 64b192e11352fe36943ab6656e1d49207f1a5595
 
-PODFILE CHECKSUM: 7fbb067e13d148a10575eb010a34df0073be201f
+PODFILE CHECKSUM: 2aa06c9a022b8dbf274116245b299554dcc5ad1a
 
 COCOAPODS: 1.16.2

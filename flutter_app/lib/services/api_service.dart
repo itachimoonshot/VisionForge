@@ -118,18 +118,33 @@ class ApiService {
     }
   }
 
+  /// Execute an `http` call with a timeout and clean [ApiException] wrapping.
+  Future<http.Response> _runHttp(
+    Future<http.Response> Function() call, {
+    Duration timeout = ApiConfig.connectionTimeout,
+  }) async {
+    try {
+      return await call().timeout(timeout);
+    } on TimeoutException {
+      throw const ApiException(
+        'Connection timed out. Check that the backend server is reachable.',
+      );
+    }
+  }
+
   /// Execute an authenticated `http` request, refreshing once on 401.
   Future<http.Response> _sendAuthorized(
     String? explicitToken,
-    Future<http.Response> Function(String token) request,
-  ) async {
+    Future<http.Response> Function(String token) request, {
+    Duration timeout = ApiConfig.connectionTimeout,
+  }) async {
     final initialToken = _resolveToken(explicitToken);
-    var response = await request(initialToken);
+    var response = await _runHttp(() => request(initialToken), timeout: timeout);
 
     if (response.statusCode == 401) {
       final newToken = await _refreshTokenCoalesced();
       if (newToken != null && newToken.isNotEmpty) {
-        response = await request(newToken);
+        response = await _runHttp(() => request(newToken), timeout: timeout);
       }
     }
     return response;
@@ -147,7 +162,11 @@ class ApiService {
       if (e.response?.statusCode == 401) {
         final newToken = await _refreshTokenCoalesced();
         if (newToken != null && newToken.isNotEmpty) {
-          return await request(newToken);
+          try {
+            return await request(newToken);
+          } on DioException catch (retryErr) {
+            throw _dioExceptionToApiException(retryErr);
+          }
         }
       }
       throw _dioExceptionToApiException(e);
@@ -251,9 +270,12 @@ class ApiService {
     } else if (e.response != null) {
       final status = e.response!.statusCode ?? 500;
       final data = e.response!.data;
-      final rawBody = data is String
-          ? data
-          : (data != null ? jsonEncode(data) : '');
+      String rawBody = '';
+      if (data is String) {
+        rawBody = data;
+      } else if (data is Map || data is List) {
+        rawBody = jsonEncode(data);
+      }
       final headerMap = <String, String>{};
       e.response!.headers.forEach((k, v) {
         if (v.isNotEmpty) headerMap[k] = v.first;
@@ -278,14 +300,16 @@ class ApiService {
     required String password,
     String? fullName,
   }) async {
-    final response = await _client.post(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authRegister}'),
-      headers: const {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'email': email,
-        'password': password,
-        if (fullName != null && fullName.isNotEmpty) 'full_name': fullName,
-      }),
+    final response = await _runHttp(
+      () => _client.post(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authRegister}'),
+        headers: const {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'email': email,
+          'password': password,
+          if (fullName != null && fullName.isNotEmpty) 'full_name': fullName,
+        }),
+      ),
     );
 
     if (response.statusCode == 201) {
@@ -304,13 +328,15 @@ class ApiService {
     required String email,
     required String password,
   }) async {
-    final response = await _client.post(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authLogin}'),
-      headers: const {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'email': email,
-        'password': password,
-      }),
+    final response = await _runHttp(
+      () => _client.post(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authLogin}'),
+        headers: const {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'email': email,
+          'password': password,
+        }),
+      ),
     );
 
     if (response.statusCode == 200) {
@@ -329,10 +355,12 @@ class ApiService {
 
   /// Refresh access token using refresh token.
   Future<AuthToken> refreshToken(String refreshToken) async {
-    final response = await _client.post(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authRefresh}'),
-      headers: const {'Content-Type': 'application/json'},
-      body: jsonEncode({'refresh_token': refreshToken}),
+    final response = await _runHttp(
+      () => _client.post(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authRefresh}'),
+        headers: const {'Content-Type': 'application/json'},
+        body: jsonEncode({'refresh_token': refreshToken}),
+      ),
     );
 
     if (response.statusCode == 200) {
@@ -629,7 +657,7 @@ class ApiService {
   Future<Map<String, dynamic>> createTrainingJob(
     String? token, {
     required String projectId,
-    String model = 'yolov8n',
+    String model = 'yolo11n-seg.pt',
     int epochs = 50,
     int batchSize = 16,
     int imgsz = 320,
@@ -856,6 +884,7 @@ class ApiService {
           'batch': 1,
         }),
       ),
+      timeout: const Duration(minutes: 5),
     );
 
     if (response.statusCode == 200) {

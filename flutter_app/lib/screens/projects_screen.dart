@@ -68,6 +68,7 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
   }
 
   Future<void> _editProject(Project project) async {
+    final formKey = GlobalKey<FormState>();
     final nameController = TextEditingController(text: project.name);
     final descController = TextEditingController(text: project.description ?? '');
 
@@ -75,20 +76,27 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Edit Project'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameController,
-              decoration: const InputDecoration(labelText: 'Project Name'),
+        content: SingleChildScrollView(
+          child: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  controller: nameController,
+                  decoration: const InputDecoration(labelText: 'Project Name'),
+                  validator: (v) =>
+                      (v == null || v.trim().isEmpty) ? 'Enter a project name' : null,
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: descController,
+                  decoration: const InputDecoration(labelText: 'Description'),
+                  maxLines: 3,
+                ),
+              ],
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: descController,
-              decoration: const InputDecoration(labelText: 'Description'),
-              maxLines: 3,
-            ),
-          ],
+          ),
         ),
         actions: [
           TextButton(
@@ -96,7 +104,11 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
+            onPressed: () {
+              if (formKey.currentState!.validate()) {
+                Navigator.of(ctx).pop(true);
+              }
+            },
             child: const Text('Save'),
           ),
         ],

@@ -62,10 +62,50 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  Future<void> _saveBackendUrl() async {
+    final raw = _backendUrlController.text.trim();
+    if (raw.isNotEmpty && !ApiConfig.isValidBaseUrl(raw)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text(
+              'Enter a valid server URL (e.g. http://192.168.0.10:8002)',
+            ),
+            backgroundColor: Theme.of(context).colorScheme.error,
+          ),
+        );
+      }
+      return;
+    }
+
+    await ApiConfig.setBaseUrlOverride(raw);
+    if (mounted) {
+      setState(() {
+        _backendUrlController.text = ApiConfig.overrideBaseUrl ?? '';
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Active backend set to ${ApiConfig.baseUrl}')),
+      );
+    }
+  }
+
   Future<void> _testBackendConnection() async {
+    final raw = _backendUrlController.text.trim();
+    if (raw.isNotEmpty && !ApiConfig.isValidBaseUrl(raw)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text(
+            'Enter a valid server URL (e.g. http://192.168.0.10:8002)',
+          ),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
+      return;
+    }
+
     setState(() => _isTestingConnection = true);
 
-    await ApiConfig.setBaseUrlOverride(_backendUrlController.text);
+    await ApiConfig.setBaseUrlOverride(raw);
     final testUrl = ApiConfig.baseUrl;
     final uri = Uri.parse('$testUrl${ApiConfig.health}');
 
@@ -117,45 +157,47 @@ class _SettingsScreenState extends State<SettingsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Change Password'),
-        content: Form(
-          key: formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextFormField(
-                controller: currentCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'Current Password',
+        content: SingleChildScrollView(
+          child: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  controller: currentCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Current Password',
+                  ),
+                  validator: (v) =>
+                      (v == null || v.isEmpty) ? 'Enter current password' : null,
                 ),
-                validator: (v) =>
-                    (v == null || v.isEmpty) ? 'Enter current password' : null,
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: newCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'New Password',
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: newCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'New Password',
+                  ),
+                  validator: (v) {
+                    if (v == null || v.length < 8) {
+                      return 'At least 8 characters';
+                    }
+                    return null;
+                  },
                 ),
-                validator: (v) {
-                  if (v == null || v.length < 8) {
-                    return 'At least 8 characters';
-                  }
-                  return null;
-                },
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: confirmCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'Confirm New Password',
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: confirmCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Confirm New Password',
+                  ),
+                  validator: (v) =>
+                      v != newCtrl.text ? 'Passwords do not match' : null,
                 ),
-                validator: (v) =>
-                    v != newCtrl.text ? 'Passwords do not match' : null,
-              ),
-            ],
+              ],
+            ),
           ),
         ),
         actions: [
@@ -468,6 +510,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     children: [
                       Expanded(
                         child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 12,
+                            ),
+                          ),
                           onPressed: _isTestingConnection
                               ? null
                               : _testBackendConnection,
@@ -479,8 +527,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     strokeWidth: 2,
                                   ),
                                 )
-                              : const Icon(Icons.network_check),
-                          label: const Text('Test Connection'),
+                              : const Icon(Icons.network_check, size: 18),
+                          label: const Text(
+                            'Test',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 12,
+                            ),
+                          ),
+                          onPressed: _saveBackendUrl,
+                          icon: const Icon(Icons.check, size: 18),
+                          label: const Text(
+                            'Save URL',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                       ),
                     ],

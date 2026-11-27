@@ -21,6 +21,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
   bool _isLoginMode = true;
   bool _showBackendField = false;
+  bool _obscurePassword = true;
 
   static const _kEmail = 'saved_email';
   static const _kLegacyPassword = 'saved_password';
@@ -62,7 +63,22 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _saveBackendUrl({bool showFeedback = true}) async {
-    await ApiConfig.setBaseUrlOverride(_backendUrlController.text);
+    final raw = _backendUrlController.text.trim();
+    if (raw.isNotEmpty && !ApiConfig.isValidBaseUrl(raw)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text(
+              'Enter a valid server URL (e.g. http://192.168.0.10:8002)',
+            ),
+            backgroundColor: Theme.of(context).colorScheme.error,
+          ),
+        );
+      }
+      return;
+    }
+
+    await ApiConfig.setBaseUrlOverride(raw);
     if (mounted) {
       _backendUrlController.text = ApiConfig.baseUrl;
       if (showFeedback) {
@@ -223,11 +239,28 @@ class _LoginScreenState extends State<LoginScreen> {
                       // Password field
                       TextFormField(
                         controller: _passwordController,
-                        obscureText: true,
+                        obscureText: _obscurePassword,
+                        textInputAction: TextInputAction.done,
+                        onFieldSubmitted: (_) {
+                          if (!authProvider.isLoading) _submit();
+                        },
                         autofillHints: const [AutofillHints.password],
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           labelText: 'Password',
-                          prefixIcon: Icon(Icons.lock),
+                          prefixIcon: const Icon(Icons.lock),
+                          suffixIcon: IconButton(
+                            icon: Icon(
+                              _obscurePassword
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                            ),
+                            tooltip: _obscurePassword
+                                ? 'Show password'
+                                : 'Hide password',
+                            onPressed: () => setState(
+                              () => _obscurePassword = !_obscurePassword,
+                            ),
+                          ),
                         ),
                         validator: (value) {
                           if (value == null || value.isEmpty) {
