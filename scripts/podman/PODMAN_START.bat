@@ -1,6 +1,7 @@
 @echo off
+cd /d "%~dp0..\.."
 echo ========================================
-echo YOLO Vision - Podman Startup
+echo VisionForge - Podman Startup
 echo ========================================
 echo.
 
@@ -35,21 +36,18 @@ echo ========================================
 echo Services Started Successfully!
 echo ========================================
 echo.
-echo Portainer UI:  http://localhost:9000
 echo Backend API:   http://localhost:8002
 echo API Docs:      http://localhost:8002/docs
 echo PostgreSQL:    localhost:5433
 echo Redis:         localhost:6379
 echo.
-echo Containers will restart automatically!
-echo To stop services, run: PODMAN_STOP.bat
+echo Optional Portainer UI: podman-compose --profile tools up -d
+echo To stop services, run: scripts\podman\PODMAN_STOP.bat
 echo.
 
-REM Open Portainer and API docs in browser
-echo Opening Portainer UI and API documentation...
+REM Open API docs in browser
+echo Opening API documentation...
 timeout /t 2 /nobreak > nul
-start http://localhost:9000
-timeout /t 1 /nobreak > nul
 start http://localhost:8002/docs
 
 echo.

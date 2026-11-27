@@ -1,4 +1,5 @@
 @echo off
+cd /d "%~dp0..\.."
 echo ================================================================================
 echo MEMORY-OPTIMIZED DESK SCENE - MECHANICAL COMPONENTS DATASET GENERATION
 echo ================================================================================

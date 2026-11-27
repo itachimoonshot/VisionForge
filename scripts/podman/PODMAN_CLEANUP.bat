@@ -1,6 +1,7 @@
 @echo off
+cd /d "%~dp0..\.."
 echo ========================================
-echo YOLO Vision - Podman Cleanup
+echo VisionForge - Podman Cleanup
 echo ========================================
 echo.
 echo WARNING: This will remove all containers, volumes, and data!
@@ -15,11 +16,11 @@ if /i not "%confirm%"=="yes" (
 
 echo.
 echo Stopping and removing all services...
-podman-compose down -v
+podman-compose --profile tools down -v
 
 echo.
 echo Removing Podman images...
-podman-compose down --rmi all
+podman-compose --profile tools down --rmi all
 
 echo.
 echo Pruning unused containers and volumes...
@@ -31,6 +32,6 @@ echo Cleanup complete!
 echo ========================================
 echo.
 echo All containers, volumes, and images removed.
-echo To start fresh, run: PODMAN_START.bat
+echo To start fresh, run: scripts\podman\PODMAN_START.bat
 echo.
 pause

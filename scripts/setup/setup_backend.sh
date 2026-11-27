@@ -49,7 +49,7 @@ echo "→ installing requirements (this pulls TensorFlow + the export chain; tak
 grep -v '^cadquery' backend/requirements.txt > /tmp/vf-core-reqs.txt
 $PIP install -r /tmp/vf-core-reqs.txt
 echo "→ attempting cadquery (STEP parsing — optional, skipped if no wheel for this arch)"
-$PIP install cadquery>=2.4.0 || echo "  ! cadquery unavailable here — STEP feature/part recognition will be disabled"
+$PIP install "cadquery>=2.4.0" || echo "  ! cadquery unavailable here — STEP feature/part recognition will be disabled"
 
 # 3. verification — import every critical package, report PASS/FAIL
 echo "→ verifying imports"

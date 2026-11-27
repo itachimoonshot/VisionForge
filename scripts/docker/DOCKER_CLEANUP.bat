@@ -1,6 +1,7 @@
 @echo off
+cd /d "%~dp0..\.."
 echo ========================================
-echo YOLO Vision - Docker Cleanup
+echo VisionForge - Docker Cleanup
 echo ========================================
 echo.
 echo WARNING: This will remove all containers, volumes, and data!
@@ -15,11 +16,11 @@ if /i not "%confirm%"=="yes" (
 
 echo.
 echo Stopping and removing all services...
-docker-compose down -v
+docker compose --profile tools down -v
 
 echo.
 echo Removing Docker images...
-docker-compose down --rmi all
+docker compose --profile tools down --rmi all
 
 echo.
 echo ========================================
@@ -27,6 +28,6 @@ echo Cleanup complete!
 echo ========================================
 echo.
 echo All containers, volumes, and images removed.
-echo To start fresh, run: DOCKER_START.bat
+echo To start fresh, run: scripts\docker\DOCKER_START.bat
 echo.
 pause

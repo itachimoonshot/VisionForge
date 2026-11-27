@@ -1,15 +1,16 @@
 @echo off
+cd /d "%~dp0..\.."
 echo ========================================
-echo YOLO Vision - Docker Restart
+echo VisionForge - Docker Restart
 echo ========================================
 echo.
 
 echo Stopping services...
-docker-compose down
+docker compose --profile tools down
 
 echo.
 echo Starting services...
-docker-compose up -d
+docker compose up -d
 
 echo.
 echo Waiting for services to be healthy...
@@ -17,7 +18,7 @@ timeout /t 10 /nobreak > nul
 
 echo.
 echo Service status:
-docker-compose ps
+docker compose ps
 
 echo.
 echo ========================================

@@ -1,11 +1,12 @@
 @echo off
+cd /d "%~dp0..\.."
 echo ========================================
-echo YOLO Vision - Podman Restart
+echo VisionForge - Podman Restart
 echo ========================================
 echo.
 
 echo Stopping services...
-podman-compose down
+podman-compose --profile tools down
 
 echo.
 echo Starting services...
@@ -24,7 +25,6 @@ echo ========================================
 echo Services restarted successfully!
 echo ========================================
 echo.
-echo Portainer UI:  http://localhost:9000
 echo Backend API:   http://localhost:8002
 echo API Docs:      http://localhost:8002/docs
 echo.

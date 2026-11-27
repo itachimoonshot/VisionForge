@@ -1,272 +1,142 @@
-# Deployment Guide
+# VisionForge Production Deployment Guide
 
-This guide provides instructions for deploying the YOLO Computer Vision Baseline application on any platform with automatic dependency management.
+This guide covers deploying the VisionForge backend stack (FastAPI, Celery, PostgreSQL, Redis, headless Blender, and YOLO training/export) and shipping the Flutter mobile app.
 
-## Quick Start
+## 1. Docker Compose Deployment (Recommended)
 
-### Windows
+Docker Compose is the recommended production path on Linux or Windows x86_64 (full `cadquery` STEP parsing + official Blender 4.4.0 + pinned TFLite export toolchain).
 
-1. **Run the automated setup script:**
-   ```batch
-   cd backend
-   setup_deployment.bat
-   ```
-
-2. **Or use the Python script:**
-   ```batch
-   cd backend
-   python setup_deployment.py
-   ```
-
-### Linux/macOS
+### Configure Environment
 
 ```bash
-cd backend
-python3 setup_deployment.py
+cp .env.example .env
 ```
 
-## Manual Setup
-
-If automatic setup fails, follow these manual steps:
-
-### 1. Create Virtual Environment
-
-```bash
-# Windows
-python -m venv backend_venv
-
-# Linux/macOS
-python3 -m venv backend_venv
-```
-
-### 2. Activate Virtual Environment
-
-```bash
-# Windows
-backend_venv\Scripts\activate
-
-# Linux/macOS
-source backend_venv/bin/activate
-```
-
-### 3. Install Dependencies
-
-```bash
-cd backend
-pip install -r requirements.txt
-```
-
-### 4. Configure Environment
-
-Create a `.env` file in the `backend` directory:
+Edit `.env` and update all production values before starting:
 
 ```env
-# Database
-DATABASE_URL=postgresql://user:password@localhost:5432/yolo_cv
-DATABASE_TEST_URL=postgresql://user:password@localhost:5432/yolo_cv_test
+APP_NAME="VisionForge API"
+APP_VERSION="1.0.0"
+DEBUG=False
 
-# Redis
-REDIS_URL=redis://localhost:6379/0
+# Generate a strong secret: python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+SECRET_KEY=<replace-with-strong-random-secret>
 
-# Security
-SECRET_KEY=your-secret-key-here
-ACCESS_TOKEN_EXPIRE_MINUTES=30
+POSTGRES_DB=yolo_assembly
+POSTGRES_USER=visionforge
+POSTGRES_PASSWORD=<replace-with-strong-db-password>
 
-# Blender
-BLENDER_PATH=C:\Program Files\Blender Foundation\Blender 5.0\blender.exe
+# Restrict CORS to your trusted web/mobile origins
+CORS_ORIGINS=["https://api.your-domain.com"]
 
-# API
-API_V1_STR=/api/v1
-PROJECT_NAME=YOLO Computer Vision Baseline
+# Tune rate limits for your deployment
+RATE_LIMIT_PER_MINUTE=600
+RATE_LIMIT_BURST=120
+AUTH_RATE_LIMIT_LOGIN=20
+AUTH_RATE_LIMIT_REGISTER=10
 ```
 
-### 5. Run Database Migrations
+> **Security note:** Never run with `DEBUG=False` and the default `SECRET_KEY`. When deploying publicly, put NGINX or Caddy with HTTPS/TLS in front of port `8002` and avoid exposing PostgreSQL (`5433`) or Redis (`6379`) to untrusted networks.
+
+### Build & Start
 
 ```bash
+docker compose up -d --build
+```
+
+- Database migrations (`alembic upgrade head`) run automatically when the `backend` container boots.
+- Optional container management UI (Portainer): `docker compose --profile tools up -d` (local/trusted networks only).
+
+### Verify Stack
+
+```bash
+# Public liveness & readiness probes
+curl -f http://localhost:8002/health
+curl -f http://localhost:8002/api/v1/monitoring/ready
+
+# Verify ML/CAD dependencies inside container
+docker compose exec backend python -c \
+  "import tensorflow, tf_keras, onnx, onnx2tf, onnx_graphsurgeon, ai_edge_litert, cadquery, ultralytics; print('OK')"
+
+# Automated E2E smoke test
+python scripts/e2e/validate_mvp.py --smoke --base-url http://localhost:8002
+```
+
+## 2. Native Deployment (macOS / Linux without Docker)
+
+See [SETUP.md](SETUP.md) for full details. Summary:
+
+```bash
+# 1. Create venv and install dependencies
+scripts/setup/setup_backend.sh
+source backend/.venv/bin/activate
+
+# 2. Configure backend/.env (copy from backend/.env.example)
+cp backend/.env.example backend/.env
+
+# 3. Apply database migrations
 cd backend
 alembic upgrade head
-```
 
-### 6. Start Services
-
-**Terminal 1 - API Server:**
-```bash
-cd backend
+# 4. Start API server
 uvicorn app.main:app --host 0.0.0.0 --port 8002
+
+# 5. Start Celery worker (separate terminal, MUST include all 4 queues)
+# Add --pool=solo on macOS for PyTorch MPS compatibility
+celery -A app.celery_app.celery_app worker --loglevel=info -Q rendering,training,default,celery
 ```
 
-**Terminal 2 - Celery Worker:**
-```bash
-cd backend
-celery -A app.celery_app worker --loglevel=info --pool=solo
-```
+## 3. GPU Acceleration
 
-## Dependencies
+Training automatically selects the best available accelerator in order: **CUDA → MPS (Apple Silicon) → CPU** (no manual config edits required).
 
-### Core Dependencies
+- **NVIDIA GPU in Docker (Linux/WSL2):** Install `nvidia-container-toolkit` and pass GPU access (`deploy.resources.reservations.devices`) in a `docker-compose.override.yml`.
+- **Apple Silicon (macOS):** Run the worker natively with `--pool=solo` (`./scripts/e2e/run_native_step_backend.sh`).
 
-- **FastAPI** - Web framework
-- **SQLAlchemy** - Database ORM
-- **Celery** - Task queue
-- **Redis** - Message broker
-- **PostgreSQL** - Database
+## 4. Mobile App Release Builds
 
-### Training Dependencies
+### Android Release APK (GitHub Actions)
 
-- **ultralytics** - YOLO training framework
-- **torch** - PyTorch deep learning
-- **torchvision** - Computer vision utilities
-- **opencv-python** - Image processing
-- **numpy, scipy, matplotlib** - Scientific computing
+Publishing a GitHub Release automatically triggers `.github/workflows/build-android.yml`, which runs `flutter analyze` and `flutter test`, builds `app-release.apk`, and attaches it to the Release.
 
-### Rendering Dependencies
+To sign release APKs with your own release keystore (instead of the debug fallback), add these repository secrets in **Settings → Secrets and variables → Actions**:
 
-- **Blender 5.0+** - 3D rendering engine
-- **opencv-python** - Image processing for labels
+| Secret | Description |
+|--------|-------------|
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded `.jks` keystore (`base64 -w 0 release.jks`) |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore store password |
+| `ANDROID_KEY_ALIAS` | Key alias inside the keystore |
+| `ANDROID_KEY_PASSWORD` | Key password |
 
-## Platform-Specific Notes
-
-### Windows
-
-- Requires **Python 3.11+**
-- Install **PostgreSQL** and **Redis** separately
-- Blender path typically: `C:\Program Files\Blender Foundation\Blender 5.0\blender.exe`
-- Use `setup_deployment.bat` for easy setup
-
-### Linux
-
-- Install system dependencies:
-  ```bash
-  sudo apt-get update
-  sudo apt-get install python3-dev python3-pip postgresql redis-server
-  ```
-- Blender path typically: `/usr/bin/blender`
-
-### macOS
-
-- Install Homebrew dependencies:
-  ```bash
-  brew install python postgresql redis
-  brew install --cask blender
-  ```
-- Blender path typically: `/Applications/Blender.app/Contents/MacOS/Blender`
-
-## Docker Deployment (Coming Soon)
-
-Future releases will include Docker compose files for one-command deployment:
+For local signed builds, export `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`, then run:
 
 ```bash
-docker-compose up -d
+cd flutter_app
+flutter build apk --release --dart-define=API_BASE_URL=https://api.your-domain.com
 ```
 
-## Troubleshooting
+### iOS Release
 
-### Import Errors
+See [INSTALL.md](INSTALL.md) (TestFlight / Ad Hoc) and [IOS_TESTING.md](IOS_TESTING.md) (developer builds with a free Apple ID).
 
-If you see `ModuleNotFoundError` for training dependencies:
+## 5. Backups & Operations
 
 ```bash
-cd backend
-pip install -r requirements.txt --force-reinstall
+# Database backup
+docker compose exec postgres pg_dump -U "${POSTGRES_USER:-yolo_user}" "${POSTGRES_DB:-yolo_assembly}" > backup.sql
+
+# Database restore
+docker compose exec -T postgres psql -U "${POSTGRES_USER:-yolo_user}" "${POSTGRES_DB:-yolo_assembly}" < backup.sql
+
+# Persistent storage backup (uploads, rendered datasets, trained models)
+tar czf storage-backup.tar.gz backend/storage/
 ```
 
-### Celery Not Starting
+## 6. Production Checklist
 
-Ensure Redis is running:
-
-```bash
-# Windows
-redis-server
-
-# Linux/macOS
-sudo systemctl start redis
-```
-
-### Database Connection Errors
-
-Check PostgreSQL is running and credentials are correct in `.env` file.
-
-###GPU Acceleration
-
-**Default**: The system uses CPU training for maximum compatibility across platforms.
-
-**IMPORTANT - Python Version Requirement for GPU Training**:
-- **PyTorch with CUDA requires Python 3.8 - 3.12**
-- **Python 3.13+ is NOT supported yet** for GPU training
-- If your current venv uses Python 3.13+, you must recreate it with Python 3.11 or 3.12
-
-**To enable GPU training** (if you have an NVIDIA GPU):
-
-0. **Check Python Version**:
-   ```bash
-   python --version
-   # If Python 3.13 or higher, recreate venv with Python 3.11/3.12:
-   # py -3.11 -m venv backend_venv  # Windows
-   # python3.11 -m venv backend_venv  # Linux/macOS
-   ```
-
-1. **Install CUDA Toolkit** from NVIDIA (CUDA 11.8 or 12.1)
-
-2. **Uninstall CPU-only PyTorch**:
-   ```bash
-   cd backend
-   pip uninstall torch torchvision
-   ```
-
-3. **Install PyTorch with CUDA**:
-   ```bash
-   # For CUDA 11.8
-   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
-
-   # For CUDA 12.1
-   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-   ```
-
-4. **Verify CUDA is available**:
-   ```bash
-   python -c "import torch; print('CUDA available:', torch.cuda.is_available()); print('Device:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
-   ```
-
-5. **Change training device** in `backend/app/training/config.py`:
-   ```python
-   # Line 181: Change from "cpu" to "0" for GPU
-   device: str = Field(default="0", description="Device(s) to use")
-   ```
-
-**Benefits of GPU training**:
-- 10-50x faster training speed
-- Can train larger models
-- Handle bigger batch sizes
-
-## Verification
-
-After deployment, verify all components:
-
-```bash
-# Test API
-curl http://localhost:8002/api/v1/health
-
-# Test Celery
-cd backend
-python -c "from app.celery_app import celery_app; print(celery_app.control.inspect().active())"
-
-# Test imports
-python -c "import ultralytics; import torch; import cv2; print('All dependencies OK')"
-```
-
-## Production Recommendations
-
-1. **Use a process manager** like systemd, supervisor, or PM2
-2. **Set up NGINX** as a reverse proxy
-3. **Enable HTTPS** with Let's Encrypt
-4. **Configure firewall** rules
-5. **Set up monitoring** with Prometheus/Grafana
-6. **Regular backups** of database and models
-7. **Log rotation** for application logs
-
-## Support
-
-For issues or questions:
-- Check `backend/logs/` directory
-- Review `test_e2e_pipeline.py` for examples
-- Consult `CLAUDE.md` for development guidelines
+- [ ] `.env` created from `.env.example` with unique `SECRET_KEY` and strong `POSTGRES_PASSWORD`
+- [ ] `DEBUG=False` and `CORS_ORIGINS` locked to trusted domains
+- [ ] Reverse proxy (NGINX / Caddy) terminating HTTPS/TLS
+- [ ] PostgreSQL and Redis ports not exposed publicly
+- [ ] Scheduled backups configured for PostgreSQL and `backend/storage/`
+- [ ] Android keystore secrets configured for signed Releases

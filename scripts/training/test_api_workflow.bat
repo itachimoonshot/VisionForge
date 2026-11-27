@@ -1,5 +1,6 @@
 @echo off
-REM Comprehensive API Test Script for YOLO Vision Backend
+cd /d "%~dp0..\.."
+REM Comprehensive API Test Script for VisionForge Backend
 REM Tests: Auth → Project → Upload → Rendering → Training → Model Retrieval
 
 setlocal enabledelayedexpansion

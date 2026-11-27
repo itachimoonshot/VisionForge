@@ -9,7 +9,7 @@ Upload a CAD assembly or Blender scene → VisionForge auto-generates labeled sy
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB.svg?logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.123-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![Flutter](https://img.shields.io/badge/Flutter-3.16+-02569B.svg?logo=flutter&logoColor=white)](https://flutter.dev)
+[![Flutter](https://img.shields.io/badge/Flutter-3.38+-02569B.svg?logo=flutter&logoColor=white)](https://flutter.dev)
 [![Ultralytics YOLO](https://img.shields.io/badge/YOLO-Ultralytics-purple.svg)](https://docs.ultralytics.com)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg?logo=docker&logoColor=white)](docker-compose.yml)
 
@@ -135,16 +135,17 @@ On x86_64 the entire stack runs in containers, including STEP feature recognitio
 git clone https://github.com/dawarazhar11/VisionForge.git
 cd VisionForge
 
-docker compose up -d --build
-docker compose exec backend alembic upgrade head     # first boot only
+cp .env.example .env                 # optional: customize secrets & ports for production
+docker compose up -d --build         # runs Alembic migrations automatically on boot
 
 # API docs: http://localhost:8002/docs
+# Optional container UI (Portainer): docker compose --profile tools up -d
 ```
 
 Verify every dependency (including the TFLite export toolchain) is present:
 
 ```bash
-docker compose exec backend python -c "import tensorflow, tf_keras, onnx, onnx2tf, ai_edge_litert, cadquery, ultralytics; print('OK')"
+docker compose exec backend python -c "import tensorflow, tf_keras, onnx, onnx2tf, onnx_graphsurgeon, ai_edge_litert, cadquery, ultralytics; print('OK')"
 ```
 
 ### Native (macOS / Linux without Docker)
@@ -152,6 +153,7 @@ docker compose exec backend python -c "import tensorflow, tf_keras, onnx, onnx2t
 ```bash
 scripts/setup/setup_backend.sh        # one-shot venv + full install + verification
 source backend/.venv/bin/activate
+cd backend
 alembic upgrade head
 uvicorn app.main:app --host 0.0.0.0 --port 8002
 ```
@@ -163,10 +165,12 @@ See **[docs/SETUP.md](docs/SETUP.md)** for platform specifics (macOS ARM64 notes
 ```bash
 cd flutter_app
 flutter pub get
-flutter run            # debug on a connected device/simulator
+flutter run                           # debug on a connected device/simulator
+# Optional custom default backend URL:
+# flutter run --dart-define=API_BASE_URL=http://<server-ip>:8002
 ```
 
-Set the backend URL on the login screen, sign in, then: **New Project → upload → render → train → download model → Detect**.
+Set the backend URL on the login screen (or **Settings**), sign in, then: **New Project → upload → review class map → render → train → download model → Detect**.
 
 ### Install on a phone (for end users)
 
@@ -192,7 +196,7 @@ scripts/        Setup, Docker/Podman lifecycle, and E2E validation
 docs/           Architecture, setup, and workflow guides
 ```
 
-**Services** (`docker compose`): `backend:8002`, `postgres`, `redis`, `celery_worker`, `celery_beat`.
+**Services** (`docker compose`): `backend:8002`, `postgres`, `redis`, `celery_worker`, `celery_beat` (plus opt-in `portainer` via `--profile tools`).
 
 **Class resolution** (the heart of the dynamic-label system):
 
@@ -226,15 +230,16 @@ Class names flow from the render job → training → the served `labels.txt`, s
 | [Install (app)](docs/INSTALL.md) | Installing the mobile app — Android APK & iOS options |
 | [iOS testing](docs/IOS_TESTING.md) | Build on your Mac, run on your iPhone (free Apple ID) + troubleshooting |
 | [Setup (backend)](docs/SETUP.md) | Install paths, dependency reproducibility, platform notes |
+| [Deployment](docs/DEPLOYMENT.md) | Production deployment (Docker Compose, native, mobile signing) |
+| [Docker Guide](docs/DOCKER_GUIDE.md) | Container lifecycle, volumes, backups, and troubleshooting |
+| [E2E Checklist](docs/E2E_MVP_CHECKLIST.md) | Automated & manual end-to-end verification walkthrough |
 | [Architecture](docs/ARCHITECTURE.md) | System design and data flow |
-| [Flutter Revamp](docs/FLUTTER_REVAMP.md) | Mobile app architecture |
-| [Deployment](docs/DEPLOYMENT.md) | Production deployment |
-| [Complete Workflow](docs/COMPLETE_WORKFLOW.md) | End-to-end walkthrough |
-| [Platform Requirements](docs/PLATFORM_REQUIREMENTS.md) | Requirements by platform |
+| [Roadmap](docs/ROADMAP.md) | Completed v1.0 milestones and post-v1 roadmap |
+| [Status / TODO](docs/TODO.md) | Feature completion status and post-v1 backlog |
 
 ## Project Status
 
-The end-to-end pipeline — upload → render → train → export → on-device detection — is implemented and validated. Detection quality depends on the training data: a model is only as good as the renders it learns from (more images, realistic materials, and more epochs improve real-world accuracy).
+VisionForge **v1.0** is feature-complete end-to-end: upload (`.step`/`.stp`/`.blend`/`.obj`/`.stl`/`.fbx`) → dynamic class mapping → headless Blender rendering with annotated previews → YOLO training with live SSE progress → TFLite/ONNX/CoreML export → on-device Flutter detection, backed by automated GitHub Actions CI ([`ci.yml`](.github/workflows/ci.yml), [`build-android.yml`](.github/workflows/build-android.yml)). Detection quality depends on the training data: more renders, realistic materials, and more epochs improve real-world accuracy.
 
 ## License
 

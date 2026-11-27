@@ -2,330 +2,120 @@
 
 ## Quick Start
 
-### 1. Install Docker Desktop
+### 1. Install Docker
 
-Download and install Docker Desktop for Windows:
-- Visit: https://www.docker.com/products/docker-desktop
-- Download the installer
-- Run the installer
-- Restart your computer if prompted
+- **Windows / macOS:** [Docker Desktop](https://www.docker.com/products/docker-desktop) (or [Podman](PODMAN_GUIDE.md))
+- **Linux:** Docker Engine + Docker Compose plugin (`docker compose version`)
 
-### 2. Start the Containers
+### 2. Configure Environment (Optional for Dev, Required for Production)
 
-Simply run:
-```batch
-DOCKER_START.bat
+```bash
+cp .env.example .env
 ```
 
-This will:
-- Start PostgreSQL database
-- Start Redis cache
-- Start FastAPI backend
-- Start Celery workers
-- Open API documentation in browser
+Edit `.env` to set `SECRET_KEY`, `POSTGRES_PASSWORD`, `DEBUG=False`, and `CORS_ORIGINS` before deploying to production. Do **not** commit `.env` (it is gitignored).
 
-**All containers are configured to restart automatically on system boot!**
+### 3. Start the Stack
 
-### 3. Stop the Containers
+From the repository root:
 
-```batch
-DOCKER_STOP.bat
+```bash
+docker compose up -d --build
 ```
 
-## Available Commands
+On Windows, you can also double-click or run `scripts\docker\DOCKER_START.bat` (it automatically switches to the repository root).
 
-### DOCKER_START.bat
-Starts all services in detached mode (runs in background).
-- Containers will restart automatically on system boot
-- Services continue running even after closing terminal
+This starts:
+- **PostgreSQL 15** (`postgres`, host port `5433` → container `5432`)
+- **Redis 7** (`redis`, port `6379`)
+- **FastAPI Backend** (`backend`, port `8002`, automatically runs `alembic upgrade head` on startup)
+- **Celery Worker** (`celery_worker`, queues `rendering,training,default,celery`)
+- **Celery Beat** (`celery_beat`)
 
-### DOCKER_STOP.bat
-Stops all running containers gracefully.
+To also start the optional **Portainer** container management UI (`http://localhost:9000`):
 
-### DOCKER_RESTART.bat
-Restarts all services (useful after configuration changes).
+```bash
+docker compose --profile tools up -d
+```
 
-### DOCKER_LOGS.bat
-View real-time logs from all services.
-- Press Ctrl+C to exit
+### 4. Stop or Clean Up
 
-### DOCKER_CLEANUP.bat
-⚠️ **WARNING**: Removes all containers, volumes, and data!
-- Use this to completely reset the system
-- All database data will be lost
+```bash
+# Stop containers (preserves volumes and data)
+docker compose --profile tools down
+
+# Stop and delete all containers + volumes (destructive!)
+docker compose --profile tools down -v
+```
+
+Windows helper scripts in `scripts/docker/`:
+- `scripts\docker\DOCKER_START.bat` — start services
+- `scripts\docker\DOCKER_STOP.bat` — stop services
+- `scripts\docker\DOCKER_RESTART.bat` — restart services
+- `scripts\docker\DOCKER_LOGS.bat` — follow logs
+- `scripts\docker\DOCKER_CLEANUP.bat` — remove containers, volumes, and images
 
 ## Services & Ports
 
-| Service | Port | URL | Description |
-|---------|------|-----|-------------|
-| Backend API | 8002 | http://localhost:8002 | FastAPI application |
-| API Docs | 8002 | http://localhost:8002/docs | Swagger UI |
-| PostgreSQL | 5433 | localhost:5433 | Database |
-| Redis | 6379 | localhost:6379 | Cache & message broker |
+| Service | Default Host Port | URL / Endpoint | Notes |
+|---------|-------------------|----------------|-------|
+| Backend API | `8002` (`BACKEND_PORT`) | `http://localhost:8002` | FastAPI app (`/health`, `/api/v1/monitoring/ready`) |
+| API Docs | `8002` | `http://localhost:8002/docs` | Swagger UI |
+| PostgreSQL | `5433` (`POSTGRES_PORT`) | `localhost:5433` | Database (`yolo_assembly`) |
+| Redis | `6379` (`REDIS_PORT`) | `localhost:6379` | Celery broker & result backend |
+| Portainer | `9000` / `9443` | `http://localhost:9000` | Opt-in via `--profile tools` |
 
-## Container Configuration
+## Persistent Storage & Volumes
 
-### Restart Policy: `unless-stopped`
-
-All containers use the `unless-stopped` restart policy, which means:
-- ✅ Containers start automatically on system boot
-- ✅ Containers restart if they crash
-- ✅ Containers remain stopped if you manually stop them
-- ❌ Containers do NOT restart if Docker daemon is stopped
-
-### Enable Docker on System Startup
-
-**Windows:**
-1. Open Docker Desktop
-2. Settings → General
-3. Enable "Start Docker Desktop when you log in"
-4. Click "Apply & Restart"
-
-Now the backend will start automatically whenever you boot your computer!
-
-## Database Initialization
-
-On first startup, the database will be automatically initialized:
-1. PostgreSQL creates the database
-2. Alembic runs migrations
-3. Tables are created
-
-To reset the database:
-```batch
-DOCKER_CLEANUP.bat
-DOCKER_START.bat
-```
-
-## Volumes (Persistent Data)
-
-The following data persists even after container restarts:
-
-- **postgres_data**: Database files
-- **redis_data**: Redis persistence
-- **./backend/storage**: Uploaded files, datasets, models
-- **./backend/logs**: Application logs
-
-## Environment Variables
-
-Configuration is managed through `docker-compose.yml`.
-
-To change settings:
-1. Edit `docker-compose.yml`
-2. Find the `environment:` section
-3. Modify values
-4. Run `DOCKER_RESTART.bat`
-
-### Important Settings to Change in Production:
-
-```yaml
-SECRET_KEY: "change-this-to-random-secret"
-DEBUG: "False"
-DATABASE_URL: "postgresql://user:pass@host/db"
-```
-
-## Troubleshooting
-
-### Container won't start
-
-Check logs:
-```batch
-DOCKER_LOGS.bat
-```
-
-Or for specific service:
-```batch
-docker-compose logs backend
-docker-compose logs postgres
-docker-compose logs redis
-docker-compose logs celery_worker
-```
-
-### Port already in use
-
-If port 8002 is already taken:
-1. Edit `docker-compose.yml`
-2. Change `"8002:8002"` to `"8003:8002"` (or any free port)
-3. Restart: `DOCKER_RESTART.bat`
-
-### Database connection errors
-
-Check if PostgreSQL is healthy:
-```batch
-docker-compose ps
-```
-
-You should see:
-```
-yolo_postgres   Up (healthy)
-```
-
-### Reset everything
-
-```batch
-DOCKER_CLEANUP.bat
-DOCKER_START.bat
-```
+- **`postgres_data`**: PostgreSQL database files
+- **`redis_data`**: Redis persistence
+- **`./backend/storage`**: Uploaded 3D/CAD files, rendered datasets, and trained/exported models
+- **`./backend/logs`**: Application logs
+- **`./blender`**: Mounted read-only at `/app/blender_scripts` for headless Blender rendering
 
 ## Development Workflow
 
-### Making Code Changes
+### Applying Backend Code or Dependency Changes
 
-1. Edit code in `backend/` directory
-2. Restart containers: `DOCKER_RESTART.bat`
-3. Changes will be reflected immediately
+The backend Python code is baked into the `visionforge-backend:local` image (shared by `backend`, `celery_worker`, and `celery_beat`). After editing `backend/` code or `backend/requirements.txt`, rebuild and recreate containers:
 
-### Adding Python Dependencies
+```bash
+docker compose up -d --build
+```
 
-1. Edit `backend/requirements.txt`
-2. Rebuild containers:
-   ```batch
-   docker-compose build --no-cache
-   docker-compose up -d
-   ```
+Changes to scripts under `blender/` take effect immediately because `./blender` is bind-mounted into the containers.
 
 ### Database Migrations
 
-Inside the backend container:
-```batch
-docker-compose exec backend alembic revision --autogenerate -m "description"
-docker-compose exec backend alembic upgrade head
+`backend` runs `alembic upgrade head` automatically on every container start. To create a new migration during development:
+
+```bash
+docker compose exec backend alembic revision --autogenerate -m "description"
+docker compose exec backend alembic upgrade head
 ```
 
-## Production Deployment
+## Health Checks & Logs
 
-For production, update these settings in `docker-compose.yml`:
-
-```yaml
-environment:
-  DEBUG: "False"
-  SECRET_KEY: "GENERATE_SECURE_RANDOM_KEY_HERE"
-  DATABASE_URL: "postgresql://secure_user:secure_pass@postgres:5432/yolo_assembly"
-  CORS_ORIGINS: '["https://your-production-domain.com"]'
-```
-
-Then remove ports exposure for security:
-- Remove `ports:` from postgres service
-- Remove `ports:` from redis service
-- Keep only backend port 8002 (or use reverse proxy)
-
-## Health Checks
-
-All services include health checks:
-
-**Backend:**
-- Endpoint: http://localhost:8002/health
-- Checks every 30s
-- Auto-restarts if unhealthy
-
-**PostgreSQL:**
-- Checks database connectivity
-- Checks every 10s
-
-**Redis:**
-- Checks Redis PING response
-- Checks every 10s
-
-## Auto-Start on System Boot
-
-### Current Configuration: ✅ Enabled
-
-All containers have `restart: unless-stopped` which means:
-- Containers start automatically when Docker Desktop starts
-- Docker Desktop can be configured to start on login
-
-### To Disable Auto-Start:
-
-Edit `docker-compose.yml` and change:
-```yaml
-restart: unless-stopped
-```
-to:
-```yaml
-restart: "no"
-```
-
-Then restart:
-```batch
-DOCKER_RESTART.bat
-```
-
-## Advanced Commands
-
-### Access backend shell:
-```batch
-docker-compose exec backend bash
-```
-
-### Access PostgreSQL:
-```batch
-docker-compose exec postgres psql -U yolo_user -d yolo_assembly
-```
-
-### Access Redis CLI:
-```batch
-docker-compose exec redis redis-cli
-```
-
-### View specific service logs:
-```batch
-docker-compose logs -f backend
-docker-compose logs -f celery_worker
-```
-
-### Scale Celery workers:
-```batch
-docker-compose up -d --scale celery_worker=3
-```
-
-## Monitoring
-
-### Container Status:
-```batch
-docker-compose ps
-```
-
-### Resource Usage:
-```batch
-docker stats
-```
-
-### Disk Usage:
-```batch
-docker system df
+```bash
+docker compose ps
+docker compose logs -f backend celery_worker
+curl -f http://localhost:8002/health
+curl -f http://localhost:8002/api/v1/monitoring/ready
 ```
 
 ## Backup & Restore
 
-### Backup Database:
-```batch
-docker-compose exec postgres pg_dump -U yolo_user yolo_assembly > backup.sql
+```bash
+# Backup database
+docker compose exec postgres pg_dump -U "${POSTGRES_USER:-yolo_user}" "${POSTGRES_DB:-yolo_assembly}" > backup.sql
+
+# Restore database
+docker compose exec -T postgres psql -U "${POSTGRES_USER:-yolo_user}" "${POSTGRES_DB:-yolo_assembly}" < backup.sql
 ```
 
-### Restore Database:
-```batch
-docker-compose exec -T postgres psql -U yolo_user yolo_assembly < backup.sql
-```
+## Troubleshooting
 
-### Backup Volumes:
-```batch
-docker run --rm -v yolo-computer-vision-baseline_postgres_data:/data -v %cd%:/backup ubuntu tar czf /backup/postgres_backup.tar.gz /data
-```
-
-## Security Checklist
-
-- [ ] Change `SECRET_KEY` in production
-- [ ] Use strong database password
-- [ ] Set `DEBUG: "False"` in production
-- [ ] Configure proper CORS origins
-- [ ] Use HTTPS in production
-- [ ] Don't expose database ports publicly
-- [ ] Regular security updates
-- [ ] Enable Docker Content Trust
-
-## Support
-
-If you encounter issues:
-1. Check logs: `DOCKER_LOGS.bat`
-2. Check container status: `docker-compose ps`
-3. Try restarting: `DOCKER_RESTART.bat`
-4. If all fails, cleanup and restart: `DOCKER_CLEANUP.bat` then `DOCKER_START.bat`
+- **Jobs stay `PENDING`**: Verify `celery_worker` is running with `-Q rendering,training,default,celery` (`docker compose logs celery_worker`).
+- **Port `8002` or `5433` already in use**: Override `BACKEND_PORT` or `POSTGRES_PORT` in `.env` and run `docker compose up -d`.
+- **STEP feature recognition on ARM64 (Apple Silicon)**: `cadquery-ocp` has no ARM64 Linux wheels; run the backend natively with `scripts/e2e/run_native_step_backend.sh` while keeping Postgres/Redis in containers (see [SETUP.md](SETUP.md)).
+- **Production hardening**: See [DEPLOYMENT.md](DEPLOYMENT.md).

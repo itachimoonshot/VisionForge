@@ -1,6 +1,7 @@
-# Claude Memory Bank System - Never commit these files
-CLAUDE.md
-CLAUDE-*.md
+# Root environment secrets (keep .env.example tracked)
+.env
+.env.local
+.env.production
 
 # Large Blender files
 *.blend
@@ -16,7 +17,10 @@ blender_packages/
 backend_venv/
 .venv-test/
 backend/.venv-test/
+backend/.venv/
 .coverage
+htmlcov/
+backend/htmlcov/
 *.npy
 yolo11n.pt
 backend/yolo11n.pt
@@ -33,13 +37,26 @@ ENV/
 # Backend
 backend/.env
 backend/storage/
+backend/logs/
 
 # Local editor / harness config
 .claude/settings.local.json
 .claude/launch.json
 backend/alembic/versions/__pycache__/
 
-# Flutter
+# Flutter (primary app)
+flutter_app/.dart_tool/
+flutter_app/.packages
+flutter_app/build/
+flutter_app/.flutter-plugins
+flutter_app/.flutter-plugins-dependencies
+flutter_app/*.iml
+flutter_app/android/local.properties
+flutter_app/ios/Pods/
+flutter_app/ios/.symlinks/
+flutter_app/ios/Flutter/ephemeral/
+
+# Legacy Flutter scaffold
 yolo_assembly_app/.dart_tool/
 yolo_assembly_app/.packages
 yolo_assembly_app/build/

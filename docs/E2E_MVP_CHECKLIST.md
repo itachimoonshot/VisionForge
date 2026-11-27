@@ -1,37 +1,35 @@
-# E2E MVP Validation Checklist (DAW-33)
+# E2E Verification Checklist
 
-iOS-first end-to-end validation: **upload → render → train → TFLite → Flutter camera inference**.
+Cross-platform end-to-end validation (Android & iOS): **upload → class map → render + previews → train → TFLite export → Flutter live camera inference**.
 
-Android is out of scope (DAW-121). Use this checklist for manual runs and `scripts/e2e/validate_mvp.py` for automated API validation.
+Use `scripts/e2e/validate_mvp.py` for automated backend pipeline verification and the checklist below for manual mobile verification.
 
 ## Prerequisites
 
-| Item | macOS (dev) | Notes |
-|------|-------------|-------|
-| Container runtime | Podman (preferred) | `podman machine start` then `podman-compose up -d` |
-| Local fallback | Homebrew PG + Redis + `.venv-test` | If Podman fails: `brew services start postgresql@16 redis`, then uvicorn + celery from `backend/.venv-test` (render needs Blender in worker or `BLENDER_PATH` on Mac) |
-| API reachable | `http://localhost:8002/health` | Backend on port 8002 |
-| Celery worker queues | `rendering,training,default,celery` | Required or jobs stay PENDING |
-| Sample upload file | `STEP Files/Test 1.STEP` | STEP works on ARM64 Docker; cadquery geometric labels only |
-| Flutter device/simulator | Xcode + `flutter run` | Physical iPhone preferred for camera |
+| Item | Local Dev / Docker | Notes |
+|------|--------------------|-------|
+| Container runtime | Docker Compose or Podman Compose | `docker compose up -d --build` (runs Alembic migrations on boot) |
+| Native macOS STEP option | `scripts/setup/setup_backend.sh` + `scripts/e2e/run_native_step_backend.sh` | Needed for `cadquery` STEP feature extraction on Apple Silicon (uses `--pool=solo` for MPS) |
+| API reachable | `http://localhost:8002/health` & `/api/v1/monitoring/ready` | Backend on port `8002` |
+| Celery worker queues | `rendering,training,default,celery` | Configured in root `docker-compose.yml` |
+| Sample upload files | `STEP Files/Test 1.STEP` or generated `generic_parts.blend` | Supports `.step`, `.stp`, `.blend`, `.obj`, `.stl`, `.fbx` |
+| Mobile client | Android APK ([INSTALL.md](INSTALL.md)) or iOS build ([IOS_TESTING.md](IOS_TESTING.md)) | Physical device recommended for camera inference |
 
-### Known platform blockers
+### Platform Notes
 
-- **ARM64 Docker**: cadquery STEP feature recognition unavailable — STEP renders use geometric heuristics, not part names (DAW-118).
-- **`.blend` uploads**: Generic class-map pipeline (DAW-119) auto-detects desk scenes or assigns one class per mesh. Custom maps via `metadata_json.class_map`. Dual-pass segmentation for desk scenes is still legacy-only.
-- **Podman machine**: If `podman-compose up -d` fails, run `podman machine init && podman machine start`.
+- **x86_64 Docker**: Full stack including `cadquery` STEP assembly/feature extraction and Blender 4.4.0 runs inside containers.
+- **ARM64 Docker (Apple Silicon)**: `cadquery` has no ARM64 Linux wheels; use `scripts/e2e/run_native_step_backend.sh` for STEP parsing, or upload `.blend`/`.obj`/`.stl`/`.fbx` directly to the containerized worker.
 
-## Phase 1 — Stack & API (automated)
+## Phase 1 — Backend Stack & API (Automated)
 
 ```bash
 # Start stack
-podman machine start   # if needed
-podman-compose up -d
+docker compose up -d --build
 
-# Smoke: health, auth, project, test job (~30s)
+# Smoke test: health, auth, project, test job (~30s)
 python scripts/e2e/validate_mvp.py --smoke
 
-# Full API pipeline: upload → render → train → TFLite (~30–90 min)
+# Full API pipeline: upload → render → train → TFLite + labels download
 python scripts/e2e/validate_mvp.py --full \
   --upload-file "STEP Files/Test 1.STEP" \
   --num-renders 2 --epochs 1
@@ -39,72 +37,56 @@ python scripts/e2e/validate_mvp.py --full \
 
 **Pass criteria**
 
-- [ ] `/health` returns 200
-- [ ] Register + login succeed
-- [ ] Project upload returns 201 with `file_path`
+- [ ] `GET /health` and `GET /api/v1/monitoring/ready` return `200`
+- [ ] Register + login (`/api/v1/auth/login/json`) + refresh (`/api/v1/auth/refresh`) succeed
+- [ ] Project upload (`POST /api/v1/projects/upload`) returns `201` with `file_path`
 - [ ] Test job reaches `SUCCESS`
-- [ ] Render job reaches `SUCCESS` with `images_generated > 0`
-- [ ] Train job reaches `SUCCESS` with `best_model_path`
+- [ ] Render job reaches `SUCCESS` with `images_generated > 0` and annotated previews at `/api/v1/jobs/{id}/previews`
+- [ ] Train job reaches `SUCCESS` with `best_model_path`, metrics, `started_at`, and `completed_at`
 - [ ] TFLite export returns `success: true`
-- [ ] Download produces `model.tflite` + `labels.txt`
+- [ ] Download produces `model.tflite` + `labels.txt` (`/api/v1/models/{id}/labels`)
 
-## Phase 2 — Flutter app (manual, iOS)
+## Phase 2 — Flutter App (Android & iOS)
 
 ### Backend URL
 
-Default compile-time URL: `http://100.108.186.54:8002` (Tailscale) in `flutter_app/lib/utils/api_config.dart`. Override via **Home → Settings → Backend URL** (saved in SharedPreferences).
+Default compile-time URL is `http://localhost:8002` (override at build time via `--dart-define=API_BASE_URL=http://<server>:8002` or at runtime on the **Login** screen / **Settings** tab, saved in `SharedPreferences`).
 
-- iOS Simulator: `http://127.0.0.1:8002` (localhost on the Mac host)
-- Physical iPhone: Mac LAN IP (e.g. `http://192.168.x.x:8002`) or Tailscale IP — `localhost` will not reach your Mac
-- Use **Test Connection** on Settings after changing the URL
+- **iOS Simulator**: `http://127.0.0.1:8002`
+- **Android Emulator**: `http://10.0.2.2:8002`
+- **Physical Android / iPhone**: Server LAN IP (e.g. `http://192.168.x.x:8002`), VPN IP (NetBird/Tailscale), or HTTPS domain
 
-### Steps
+### Walkthrough (4-Tab Navigation: Projects · Detect · Models · Settings)
 
 ```bash
 cd flutter_app
 flutter pub get
-flutter run   # iOS simulator or connected iPhone
+flutter run --release   # or install app-release.apk on Android
 ```
 
-| Step | Home button / screen | Pass |
-|------|----------------------|------|
-| 1 | Login / Register | Authenticated, no API errors |
-| 2 | **My Projects** | Upload STEP or `.blend`; project visible in list |
-| 3 | **Training Jobs** | Create render job; SSE progress updates (DAW-39) |
-| 4 | **Training Jobs** | Render completes; create train job |
-| 5 | **My Models** | Trained model listed after train SUCCESS |
-| 6 | **My Models** | Tap download → TFLite + `labels.txt` saved; tap **Set Active** (or snackbar action) |
-| 7 | **Start Detection** (`DetectionScreen`) | Active model loads; live bounding boxes on camera preview |
+| Step | Tab / Screen | Pass Criteria |
+|------|--------------|---------------|
+| 1 | **Login / Register** | Set Backend URL, sign in; user email loaded via `/auth/me`; no plaintext password persisted |
+| 2 | **Projects → New Project** | Upload `.step`, `.blend`, or mesh; review/edit class map; start render job |
+| 3 | **Project Detail** | Live SSE progress updates; cancel active job works; completed render shows tappable annotated preview grid |
+| 4 | **Project Detail → Train** | Launch training job; SSE progress updates per epoch; tap completed job to view real **Training Results** metrics |
+| 5 | **Models** | Trained model listed with class names; download `.tflite` + `labels.txt`; tap **Set Active**; **Compare Models** runs real inference on a picked image |
+| 6 | **Detect** | Active model loads with dynamic `labels.txt`; live camera preview draws properly scaled bounding boxes + class labels; pauses when switching tabs |
+| 7 | **Settings** | Test Connection works; **Change Password** calls `/auth/change-password`; **Clear Cache** removes cached files; **Logout** returns cleanly to Login screen |
 
-**Pass criteria**
+## Phase 3 — CI Verification
 
-- [ ] SSE progress bar updates without 10s polling lag
-- [ ] TFLite + labels load on **Start Detection** (requires active model from step 6)
-- [ ] At least one bounding box overlay on test subject (simulator camera or physical iPhone)
-
-## Phase 3 — Evidence & sign-off
-
-Capture for Linear DAW-33:
-
-- [ ] `validate_mvp.py` JSON summary (full mode)
-- [ ] Screenshot: Training Jobs with completed render + train
-- [ ] Screenshot: Camera screen with detections
-- [ ] Note any FAILED job `error_message` from API
+- [ ] `.github/workflows/ci.yml`: `Backend Tests (pytest)` passes with 0 failures
+- [ ] `.github/workflows/ci.yml`: `Flutter Analyze & Test` passes with 0 issues (`flutter analyze --fatal-infos`) and all `flutter test` cases passing
+- [ ] `.github/workflows/build-android.yml`: builds `app-release.apk` cleanly
 
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
-| Jobs stuck PENDING | Celery queue mismatch | Check worker `-Q rendering,training,default,celery` |
-| Render FAILED "cadquery" | STEP on ARM64 | Expected; geometric path still runs |
-| Render FAILED "Blender not found" | Missing in container | Rebuild worker image |
-| Train FAILED "No successful rendering" | Render not done / wrong project | Wait for render SUCCESS |
-| Flutter can't reach API | Wrong base URL | Settings → Backend URL |
-| TFLite export fails | Missing tensorflow/onnx deps in worker | Check worker logs |
-
-## Related issues
-
-- DAW-119 — Generic class maps (unblocks arbitrary `.blend`)
-- DAW-118 — STEP part names → labels
-- DAW-120 — Pre-render 3D annotation UI
-- DAW-121 — Android (deferred)
+| Jobs stuck `PENDING` | Celery queue mismatch | Ensure worker runs with `-Q rendering,training,default,celery` |
+| Render `FAILED` ("cadquery") | STEP inside ARM64 container | Use x86_64 Docker or `./scripts/e2e/run_native_step_backend.sh` |
+| Render `FAILED` ("Blender not found") | Missing in native PATH | Install Blender or set `BLENDER_PATH` |
+| Train `FAILED` ("No successful rendering") | Render not finished | Wait for render `SUCCESS` |
+| Flutter can't reach API | Wrong URL or firewall | Check Backend URL in Login/Settings; verify LAN/VPN port `8002` is reachable |
+| TFLite export fails | Missing export deps in native venv | Re-run `scripts/setup/setup_backend.sh` |

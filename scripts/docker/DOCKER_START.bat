@@ -1,6 +1,7 @@
 @echo off
+cd /d "%~dp0..\.."
 echo ========================================
-echo YOLO Vision - Docker Startup
+echo VisionForge - Docker Startup
 echo ========================================
 echo.
 
@@ -16,8 +17,8 @@ if %errorlevel% neq 0 (
 echo Starting all Docker services...
 echo.
 
-REM Start all services with docker-compose
-docker-compose up -d
+REM Start all services with docker compose
+docker compose up -d
 
 echo.
 echo ========================================
@@ -29,28 +30,25 @@ REM Wait for services to be ready
 timeout /t 10 /nobreak > nul
 
 echo Checking service status...
-docker-compose ps
+docker compose ps
 
 echo.
 echo ========================================
 echo Services Started Successfully!
 echo ========================================
 echo.
-echo Portainer UI:  http://localhost:9000
 echo Backend API:   http://localhost:8002
 echo API Docs:      http://localhost:8002/docs
 echo PostgreSQL:    localhost:5433
 echo Redis:         localhost:6379
 echo.
-echo Containers will restart automatically on system boot!
-echo To stop services, run: DOCKER_STOP.bat
+echo Optional Portainer UI: docker compose --profile tools up -d
+echo To stop services, run: scripts\docker\DOCKER_STOP.bat
 echo.
 
-REM Open Portainer and API docs in browser
-echo Opening Portainer UI and API documentation...
+REM Open API docs in browser
+echo Opening API documentation...
 timeout /t 2 /nobreak > nul
-start http://localhost:9000
-timeout /t 1 /nobreak > nul
 start http://localhost:8002/docs
 
 echo.

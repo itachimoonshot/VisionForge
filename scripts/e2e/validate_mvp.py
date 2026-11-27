@@ -427,7 +427,7 @@ def parse_args() -> argparse.Namespace:
         "--upload-file",
         type=Path,
         default=REPO_ROOT / "STEP Files" / "Test 1.STEP",
-        help="3D file for upload (STEP for ARM64 Docker; .blend needs demo scene)",
+        help="3D file for upload (.step, .stp, .blend, .obj, .stl, .fbx)",
     )
     parser.add_argument("--num-renders", type=int, default=2, help="Minimal renders for full mode")
     parser.add_argument("--epochs", type=int, default=1, help="Minimal epochs for full mode")

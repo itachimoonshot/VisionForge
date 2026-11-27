@@ -1,6 +1,7 @@
 @echo off
+cd /d "%~dp0..\.."
 echo ========================================
-echo YOLO Vision - Podman Logs
+echo VisionForge - Podman Logs
 echo ========================================
 echo.
 echo Showing logs for all services...

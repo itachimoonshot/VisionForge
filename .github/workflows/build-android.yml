@@ -5,20 +5,23 @@ name: Build Android APK
 # build artifact, and attached to a GitHub Release when you publish one.
 #
 #   • Manual run:  Actions tab → "Build Android APK" → Run workflow
-#   • On release:  publish a Release (or push a v* tag) → APK attached to it
+#   • On release:  publish a Release → APK built and attached to it
 #
-# Users then download the APK from the Releases page and install it (enabling
-# "install from unknown sources" once). No Google account required.
+# Optional release signing: add repository secrets ANDROID_KEYSTORE_BASE64,
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD.
+# When omitted, Gradle falls back to debug signing so test APKs still build.
 
 on:
   workflow_dispatch:
   release:
     types: [published]
-  push:
-    tags: ['v*']
 
 permissions:
   contents: write   # needed to attach the APK to the release
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-apk:
@@ -41,16 +44,28 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Scaffold Android project if missing
-        run: |
-          if [ ! -d android ]; then
-            flutter create --platforms=android --org com.yolovision .
-          fi
-
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Quality gate (analyze & test)
+        run: |
+          flutter analyze --fatal-infos
+          flutter test
+
+      - name: Decode release keystore (optional)
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-keystore.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release-keystore.jks" >> "$GITHUB_ENV"
+
       - name: Build release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build apk --release
 
       - name: Upload APK artifact
