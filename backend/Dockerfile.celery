@@ -1,41 +1,63 @@
-# Use Python 3.11 slim image for smaller footprint
+# Celery worker image (shares system/Blender/ML toolchain with main Dockerfile)
 FROM python:3.11-slim
 
-# Set working directory
 WORKDIR /app
 
-# Set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    C_FORCE_ROOT=true
+    C_FORCE_ROOT=true \
+    BLENDER_VERSION=4.4.0 \
+    BLENDER_DIR=/opt/blender
 
-# Install system dependencies for PostgreSQL, Blender rendering, and ML tasks
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
+    g++ \
     postgresql-client \
     libpq-dev \
-    # Future dependencies for Blender/ML tasks
-    # libgl1-mesa-glx \
-    # libglib2.0-0 \
+    wget \
+    xz-utils \
+    libgl1 \
+    libglib2.0-0 \
+    libsm6 \
+    libxrender1 \
+    libxext6 \
+    libxi6 \
+    libxkbcommon0 \
+    libxfixes3 \
+    libxrandr2 \
+    libxcursor1 \
+    libx11-6 \
+    libegl1 \
+    libgles2 \
+    libopengl0 \
+    libgl1-mesa-dri \
+    libglx-mesa0 \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements first for better layer caching
+RUN ARCH=$(uname -m) && \
+    if [ "$ARCH" = "x86_64" ]; then \
+        wget -q "https://download.blender.org/release/Blender4.4/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
+            -O /tmp/blender.tar.xz && \
+        mkdir -p ${BLENDER_DIR} && \
+        tar -xf /tmp/blender.tar.xz -C ${BLENDER_DIR} --strip-components=1 && \
+        rm /tmp/blender.tar.xz && \
+        ln -s ${BLENDER_DIR}/blender /usr/local/bin/blender; \
+    else \
+        apt-get update && apt-get install -y --no-install-recommends blender && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 COPY requirements.txt .
+RUN grep -v "^cadquery" requirements.txt > /tmp/requirements-core.txt && \
+    pip install --no-cache-dir --retries 10 --timeout 120 -r /tmp/requirements-core.txt && \
+    (pip install --no-cache-dir cadquery || echo "cadquery unavailable for this arch — STEP feature recognition disabled")
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Copy application code
 COPY . .
 
-# Create directories for worker tasks
-RUN mkdir -p /app/uploads /app/datasets /app/models
+RUN mkdir -p storage/uploads storage/datasets storage/models logs
 
-# Health check for Celery (checks if worker is processing tasks)
-HEALTHCHECK --interval=60s --timeout=30s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=60s --timeout=30s --start-period=20s --retries=3 \
     CMD celery -A app.celery_app inspect ping -d celery@$HOSTNAME || exit 1
 
-# Run Celery worker
-CMD ["celery", "-A", "app.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+CMD ["celery", "-A", "app.celery_app", "worker", "--loglevel=info", "-Q", "default,rendering,training", "--concurrency=1"]

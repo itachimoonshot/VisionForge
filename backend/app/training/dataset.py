@@ -75,18 +75,19 @@ class YOLODatasetPreparer:
 
         logger.info(f"Found {len(image_files)} images in {source_dir}")
 
-        # Verify corresponding labels exist
-        label_files = []
+        # Pair each image with its matching stem .txt label
+        dataset_pairs: List[Tuple[Path, Path]] = []
         for img_path in image_files:
             label_path = img_path.with_suffix(".txt")
             if label_path.exists():
-                label_files.append(label_path)
+                dataset_pairs.append((img_path, label_path))
             else:
                 logger.warning(f"Missing label for {img_path.name}")
 
-        if len(label_files) == 0:
+        if not dataset_pairs:
             raise ValueError("No label files found")
 
+        label_files = [lbl for _, lbl in dataset_pairs]
         logger.info(f"Found {len(label_files)} matching labels")
 
         # Auto-detect class names if not provided
@@ -97,13 +98,16 @@ class YOLODatasetPreparer:
         # Create directory structure
         self._create_directory_structure()
 
-        # Split dataset
-        dataset_pairs = list(zip(image_files[:len(label_files)], label_files))
+        # Split dataset (ensure at least 1 train and 1 val sample even for tiny sets)
         random.shuffle(dataset_pairs)
 
-        split_idx = int(len(dataset_pairs) * train_split)
-        train_pairs = dataset_pairs[:split_idx]
-        val_pairs = dataset_pairs[split_idx:]
+        if len(dataset_pairs) == 1:
+            train_pairs = list(dataset_pairs)
+            val_pairs = list(dataset_pairs)
+        else:
+            split_idx = max(1, min(len(dataset_pairs) - 1, int(len(dataset_pairs) * train_split)))
+            train_pairs = dataset_pairs[:split_idx]
+            val_pairs = dataset_pairs[split_idx:]
 
         logger.info(f"Split: {len(train_pairs)} train, {len(val_pairs)} val")
 
@@ -121,6 +125,7 @@ class YOLODatasetPreparer:
             "train_images": len(train_pairs),
             "val_images": len(val_pairs),
             "num_classes": len(class_names),
+            "class_names": list(class_names),
         }
 
         logger.info(f"Dataset prepared successfully at {self.output_base_dir}")

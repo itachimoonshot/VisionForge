@@ -112,6 +112,38 @@ class BlenderRunner:
         )
         return self._attach_class_map_from_output(result)
 
+    def render_mesh_geometry(
+        self,
+        mesh_file_path: str,
+        output_dir: str,
+        config: BlenderRenderConfig,
+        project_metadata: Optional[Dict[str, Any]] = None,
+    ) -> BlenderExecutionResult:
+        """
+        Render synthetic data from a standalone mesh file (.obj, .stl, .fbx).
+        Opens an empty Blender scene and imports the mesh via generic_blend_render_script.py.
+        """
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+
+        class_map_path = self._write_blend_class_map_hint(
+            output_dir, project_metadata
+        )
+        script_path, env = self._prepare_generic_blend_script(
+            output_dir, config, class_map_path
+        )
+        env["VFORGE_IMPORT_MESH_PATH"] = str(mesh_file_path)
+
+        cmd = [
+            self.blender_path,
+            "--background",
+            "--python", script_path,
+        ]
+
+        result = self._execute_blender(
+            cmd, output_dir, config.num_renders, env=env
+        )
+        return self._attach_class_map_from_output(result)
+
     def render_step_geometry(
         self,
         stl_path: str,
@@ -397,6 +429,7 @@ class BlenderRunner:
             "VFORGE_RESOLUTION_X":  str(config.resolution_x),
             "VFORGE_RESOLUTION_Y":  str(config.resolution_y),
             "VFORGE_EEVEE_SAMPLES": str(config.eevee_samples),
+            "VFORGE_FOCAL_LENGTH":  str(config.focal_length),
         })
         if class_map_path:
             env["VFORGE_CLASS_MAP_JSON"] = class_map_path

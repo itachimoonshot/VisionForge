@@ -1,21 +1,31 @@
 """
 Dataset management API endpoints - Download and preview generated datasets.
 """
+import os
+import tempfile
 import uuid
 import zipfile
-import io
 from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from sqlalchemy.orm import Session
 from loguru import logger
 
 from app.api.deps import get_db, get_current_active_user
 from app.models.user import User
 from app.models.training_job import TrainingJob
+from app.services.storage import sanitize_download_filename
 
 router = APIRouter()
+
+
+def _unlink_silent(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 @router.get("/{job_id}/preview")
@@ -150,36 +160,41 @@ def download_dataset(
             detail="Dataset directory not found",
         )
 
-    # Create ZIP in memory
-    zip_buffer = io.BytesIO()
+    # Write ZIP to a temporary file on disk to avoid buffering large datasets in RAM
+    tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False, prefix=f"dataset_{job_id}_")
+    tmp_path = tmp.name
+    tmp.close()
 
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-        if include_images:
-            for image_path in output_dir.glob("*.png"):
-                zip_file.write(
-                    image_path,
-                    arcname=f"images/{image_path.name}"
-                )
+    try:
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zip_file:
+            if include_images:
+                for image_path in sorted(output_dir.glob("*.png")):
+                    zip_file.write(
+                        image_path,
+                        arcname=f"images/{image_path.name}"
+                    )
 
-        if include_labels:
-            for label_path in output_dir.glob("*.txt"):
-                zip_file.write(
-                    label_path,
-                    arcname=f"labels/{label_path.name}"
-                )
+            if include_labels:
+                for label_path in sorted(output_dir.glob("*.txt")):
+                    zip_file.write(
+                        label_path,
+                        arcname=f"labels/{label_path.name}"
+                    )
+    except Exception:
+        _unlink_silent(tmp_path)
+        raise
 
-    zip_buffer.seek(0)
-
-    # Generate filename
-    project_name = job.project.name.replace(" ", "_")
-    filename = f"{project_name}_dataset_{job_id}.zip"
+    # Generate sanitized filename
+    safe_project_name = sanitize_download_filename(job.project.name, fallback=str(job.project_id)).replace(" ", "_")
+    filename = f"{safe_project_name}_dataset_{job_id}.zip"
 
     logger.info(f"Dataset downloaded: job_id={job_id}, user={current_user.email}")
 
-    return StreamingResponse(
-        zip_buffer,
+    return FileResponse(
+        path=tmp_path,
         media_type="application/zip",
-        headers={"Content-Disposition": f"attachment; filename={filename}"}
+        filename=filename,
+        background=BackgroundTask(_unlink_silent, tmp_path),
     )
 
 

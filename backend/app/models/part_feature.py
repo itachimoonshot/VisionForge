@@ -60,7 +60,7 @@ class PartFeature(Base):
     length = Column(Float, nullable=True)   # slots
 
     # Feature-specific extras (area, is_through_hole, pitch, etc.)
-    properties_json = Column(JSONB, default={})
+    properties_json = Column(JSONB, default=dict)
 
     created_at = Column(DateTime, default=datetime.utcnow)
 

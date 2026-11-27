@@ -8,7 +8,7 @@ from loguru import logger
 
 from app.api.deps import get_db, get_current_active_user
 from app.models.user import User
-from app.schemas.auth import Token, UserLogin, RefreshTokenRequest
+from app.schemas.auth import Token, UserLogin, RefreshTokenRequest, ChangePasswordRequest
 from app.schemas.user import UserCreate, UserResponse
 from app.services.auth import (
     authenticate_user,
@@ -16,7 +16,10 @@ from app.services.auth import (
     create_refresh_token,
     create_user,
     get_user_by_email,
+    get_user_by_id,
     decode_token,
+    verify_password,
+    update_user_password,
 )
 
 router = APIRouter()
@@ -166,9 +169,9 @@ def refresh_token(
         New access token and refresh token
 
     Raises:
-        HTTPException: If refresh token is invalid
+        HTTPException: If refresh token is invalid or user is inactive/missing
     """
-    token_data = decode_token(refresh_request.refresh_token)
+    token_data = decode_token(refresh_request.refresh_token, expected_type="refresh")
 
     if token_data is None or token_data.user_id is None:
         raise HTTPException(
@@ -177,15 +180,47 @@ def refresh_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    user = get_user_by_id(db, user_id=token_data.user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Inactive user account",
+        )
+
     # Create new tokens
-    access_token = create_access_token(data={"sub": token_data.user_id})
-    new_refresh_token = create_refresh_token(data={"sub": token_data.user_id})
+    access_token = create_access_token(data={"sub": str(user.id)})
+    new_refresh_token = create_refresh_token(data={"sub": str(user.id)})
 
     return {
         "access_token": access_token,
         "refresh_token": new_refresh_token,
         "token_type": "bearer"
     }
+
+
+@router.post("/change-password", status_code=status.HTTP_200_OK)
+def change_password(
+    payload: ChangePasswordRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Change the authenticated user's password."""
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect",
+        )
+
+    update_user_password(db, current_user, payload.new_password)
+    logger.info(f"Password changed for user: {current_user.email}")
+    return {"message": "Password updated successfully"}
 
 
 @router.get("/me", response_model=UserResponse)

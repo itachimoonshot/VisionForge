@@ -40,7 +40,7 @@ class TestAuthRegistration:
         }
         response = client.post("/api/v1/auth/register", json=invalid_data)
 
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     def test_register_missing_fields(self, client):
         """Test registration with missing required fields fails."""
@@ -50,7 +50,7 @@ class TestAuthRegistration:
         }
         response = client.post("/api/v1/auth/register", json=incomplete_data)
 
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 class TestAuthLogin:
@@ -102,7 +102,7 @@ class TestAuthLogin:
         """Test login without credentials fails."""
         response = client.post("/api/v1/auth/login", data={})
 
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 class TestAuthTokenRefresh:
@@ -166,3 +166,99 @@ class TestAuthProtectedEndpoints:
         data = response.json()
         assert data["email"] == test_user["email"]
         assert data["id"] == test_user["id"]
+
+
+class TestAuthSecurityHardening:
+    """Tests for JWT type enforcement, inactive refresh, password change, and startup guard."""
+
+    def test_refresh_token_rejected_as_access_token(self, client, test_user, test_user_data):
+        login_resp = client.post(
+            "/api/v1/auth/login",
+            data={"username": test_user_data["email"], "password": test_user_data["password"]},
+        )
+        refresh_tok = login_resp.json()["refresh_token"]
+
+        resp = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {refresh_tok}"})
+        assert resp.status_code == status.HTTP_401_UNAUTHORIZED
+
+    def test_access_token_rejected_on_refresh_endpoint(self, client, test_user, test_user_data):
+        login_resp = client.post(
+            "/api/v1/auth/login",
+            data={"username": test_user_data["email"], "password": test_user_data["password"]},
+        )
+        access_tok = login_resp.json()["access_token"]
+
+        resp = client.post("/api/v1/auth/refresh", json={"refresh_token": access_tok})
+        assert resp.status_code == status.HTTP_401_UNAUTHORIZED
+
+    def test_refresh_rejected_for_inactive_user(self, client, db, test_user, test_user_data):
+        from app.models.user import User
+
+        login_resp = client.post(
+            "/api/v1/auth/login",
+            data={"username": test_user_data["email"], "password": test_user_data["password"]},
+        )
+        refresh_tok = login_resp.json()["refresh_token"]
+
+        user = db.query(User).filter(User.email == test_user_data["email"]).first()
+        user.is_active = False
+        db.commit()
+
+        resp = client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_tok})
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_malformed_uuid_sub_returns_401(self, client):
+        from app.services.auth import create_access_token
+
+        bad_token = create_access_token(data={"sub": "not-a-uuid"})
+        resp = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {bad_token}"})
+        assert resp.status_code == status.HTTP_401_UNAUTHORIZED
+
+    def test_login_json_success(self, client, test_user, test_user_data):
+        resp = client.post(
+            "/api/v1/auth/login/json",
+            json={"email": test_user_data["email"], "password": test_user_data["password"]},
+        )
+        assert resp.status_code == status.HTTP_200_OK
+        assert "access_token" in resp.json()
+
+    def test_change_password_success_and_wrong_password(self, client, auth_headers, test_user_data):
+        # Wrong current password -> 400
+        bad = client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": "wrongpassword", "new_password": "NewSecurePassword123"},
+            headers=auth_headers,
+        )
+        assert bad.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Correct current password -> 200
+        ok = client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": test_user_data["password"], "new_password": "NewSecurePassword123"},
+            headers=auth_headers,
+        )
+        assert ok.status_code == status.HTTP_200_OK
+
+        # Old password no longer logs in; new password works
+        old_login = client.post(
+            "/api/v1/auth/login",
+            data={"username": test_user_data["email"], "password": test_user_data["password"]},
+        )
+        assert old_login.status_code == status.HTTP_401_UNAUTHORIZED
+
+        new_login = client.post(
+            "/api/v1/auth/login",
+            data={"username": test_user_data["email"], "password": "NewSecurePassword123"},
+        )
+        assert new_login.status_code == status.HTTP_200_OK
+
+    def test_default_secret_key_blocked_in_production(self, monkeypatch):
+        from app.main import _validate_security_settings
+        from app.config import settings
+
+        monkeypatch.delenv("TESTING", raising=False)
+        monkeypatch.setattr(settings, "DEBUG", False)
+        monkeypatch.setattr(settings, "SECRET_KEY", "dev-secret-key-change-in-production")
+
+        with pytest.raises(RuntimeError, match="SECRET_KEY"):
+            _validate_security_settings()

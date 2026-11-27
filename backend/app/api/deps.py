@@ -1,13 +1,11 @@
 """
 API dependencies - Authentication, database session, etc.
 """
-from typing import Generator
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError
 from sqlalchemy.orm import Session
 
-from app.database import SessionLocal
+from app.database import get_db
 from app.models.user import User
 from app.services.auth import decode_token, get_user_by_id
 
@@ -15,36 +13,15 @@ from app.services.auth import decode_token, get_user_by_id
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
 
-def get_db() -> Generator[Session, None, None]:
-    """
-    Dependency to get database session.
-
-    Usage:
-        @app.get("/items")
-        def read_items(db: Session = Depends(get_db)):
-            return db.query(Item).all()
-    """
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
 async def get_current_user(
     token: str = Depends(oauth2_scheme),
     db: Session = Depends(get_db)
 ) -> User:
     """
-    Get current authenticated user from JWT token.
-
-    Usage:
-        @app.get("/me")
-        def read_current_user(user: User = Depends(get_current_user)):
-            return user
+    Get current authenticated user from JWT access token.
 
     Raises:
-        HTTPException: If token is invalid or user not found
+        HTTPException: If token is invalid, wrong type, or user not found
     """
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -52,7 +29,7 @@ async def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
 
-    token_data = decode_token(token)
+    token_data = decode_token(token, expected_type="access")
 
     if token_data is None or token_data.user_id is None:
         raise credentials_exception

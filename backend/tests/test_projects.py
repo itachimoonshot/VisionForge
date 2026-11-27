@@ -228,7 +228,7 @@ class TestProjectClassMap:
             headers=auth_headers
         )
 
-        assert patch_response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert patch_response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     def test_set_class_map_preserves_name_update(self, client, auth_headers, test_project):
         """class_map and name can be updated in the same PATCH."""

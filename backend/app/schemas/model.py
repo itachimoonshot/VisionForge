@@ -1,9 +1,9 @@
 """
 Pydantic schemas for trained model management.
 """
-from typing import List, Dict, Optional
+from typing import List, Dict, Literal, Optional
 from datetime import datetime
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 import uuid
 
 
@@ -30,8 +30,7 @@ class ModelResponse(BaseModel):
     created_at: datetime = Field(..., description="Model creation timestamp")
     status: str = Field(..., description="Job status (SUCCESS, FAILED, etc.)")
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ModelListResponse(BaseModel):
@@ -47,7 +46,9 @@ class ModelListResponse(BaseModel):
 class ModelExportRequest(BaseModel):
     """Request schema for model export."""
 
-    format: str = Field(..., description="Export format (onnx, tflite, coreml, torchscript)")
+    format: Literal["onnx", "tflite", "coreml", "torchscript"] = Field(
+        ..., description="Export format (onnx, tflite, coreml, torchscript)"
+    )
     imgsz: int = Field(default=640, ge=320, le=1280, description="Input image size")
     optimize: bool = Field(default=True, description="Optimize for deployment")
     half: bool = Field(default=False, description="Use FP16 precision")
@@ -55,8 +56,8 @@ class ModelExportRequest(BaseModel):
     simplify: bool = Field(default=True, description="Simplify ONNX model")
     batch: int = Field(default=1, ge=1, le=32, description="Batch size")
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "format": "onnx",
                 "imgsz": 640,
@@ -65,6 +66,7 @@ class ModelExportRequest(BaseModel):
                 "simplify": True
             }
         }
+    )
 
 
 class ModelExportResponse(BaseModel):

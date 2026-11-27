@@ -32,7 +32,9 @@ from app.schemas.project import (
     PartFeatureListResponse,
 )
 from app.blender.class_map import parse_metadata_class_map
-from app.services.storage import storage_service
+from app.services.storage import storage_service, sanitize_download_filename
+from app.celery_app import celery_app
+from app.models.training_job import TrainingJob
 
 router = APIRouter()
 
@@ -61,12 +63,13 @@ async def upload_project(
     Raises:
         HTTPException: If file validation fails or storage quota exceeded
     """
-    # Check storage quota
-    if not storage_service.check_storage_quota(
-        current_user.id, current_user.storage_quota_mb
-    ):
+    # Check storage quota (and pass remaining quota into streaming save)
+    used_bytes = storage_service.get_user_storage_used(current_user.id)
+    quota_bytes = current_user.storage_quota_mb * 1024 * 1024
+    remaining_bytes = quota_bytes - used_bytes
+    if remaining_bytes <= 0:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"Storage quota exceeded. Current quota: {current_user.storage_quota_mb}MB",
         )
 
@@ -76,7 +79,7 @@ async def upload_project(
     try:
         # Save file to storage
         file_path, file_size = await storage_service.save_upload_file(
-            file, current_user.id, project_id
+            file, current_user.id, project_id, remaining_quota_bytes=remaining_bytes
         )
 
         # Get file type
@@ -291,7 +294,7 @@ def update_project(
             parsed = None
         if parsed is None:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=(
                     "Invalid class_map: expected {object_name: class_index} or "
                     "{'object_to_class': {...}, 'class_names': [...]}"
@@ -387,8 +390,26 @@ def delete_project(
             detail="Not authorized to delete this project",
         )
 
-    # Delete file from storage
+    # Revoke any active Celery jobs for this project before deletion
+    active_jobs = (
+        db.query(TrainingJob)
+        .filter(
+            TrainingJob.project_id == project.id,
+            TrainingJob.status.in_(["PENDING", "RUNNING", "QUEUED"]),
+        )
+        .all()
+    )
+    for job in active_jobs:
+        celery_task_id = (job.metrics_json or {}).get("celery_task_id")
+        if celery_task_id:
+            try:
+                celery_app.control.revoke(celery_task_id, terminate=True)
+            except Exception as exc:
+                logger.warning(f"Could not revoke Celery task {celery_task_id}: {exc}")
+
+    # Delete uploaded files and rendered/trained artifacts from storage
     storage_service.delete_project_directory(current_user.id, project.id)
+    storage_service.delete_project_artifacts(project.id)
 
     # Delete from database
     db.delete(project)
@@ -442,10 +463,12 @@ def download_project_file(
             detail="Project file not found on server",
         )
 
-    # Return file
+    # Return file with sanitized filename
+    safe_name = sanitize_download_filename(project.name, fallback=str(project.id))
+    ext = project.file_type if project.file_type.startswith(".") else f".{project.file_type}"
     return FileResponse(
         path=str(file_path),
-        filename=f"{project.name}{project.file_type}",
+        filename=f"{safe_name}{ext}",
         media_type="application/octet-stream",
     )
 

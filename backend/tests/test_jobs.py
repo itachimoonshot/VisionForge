@@ -358,3 +358,94 @@ class TestJobStream:
         response = client.get(f"/api/v1/jobs/{fake_id}/stream")
 
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+class TestJobFinalizationFixes:
+    """Tests for up-front config validation, real Celery revoke, timestamps, and cancellation guard."""
+
+    def test_create_render_job_rejects_invalid_config(self, client, auth_headers, test_project):
+        resp = client.post(
+            "/api/v1/jobs/",
+            json={
+                "project_id": test_project["id"],
+                "job_type": "render",
+                "config": {"num_renders": 0},
+            },
+            headers=auth_headers,
+        )
+        assert resp.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    def test_create_train_job_rejects_invalid_config(self, client, auth_headers, test_project):
+        resp = client.post(
+            "/api/v1/jobs/",
+            json={
+                "project_id": test_project["id"],
+                "job_type": "train",
+                "config": {"epochs": 0},
+            },
+            headers=auth_headers,
+        )
+        assert resp.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    @patch("app.api.jobs.celery_app.control.revoke")
+    @patch("app.workers.tasks.echo_task.delay")
+    def test_cancel_job_revokes_celery_task_and_blocks_recancel(
+        self, mock_delay, mock_revoke, client, auth_headers, test_project
+    ):
+        mock_delay.return_value.id = "celery-task-123"
+        created = client.post(
+            "/api/v1/jobs/",
+            json={"project_id": test_project["id"], "job_type": "test", "config": {}},
+            headers=auth_headers,
+        )
+        job_id = created.json()["id"]
+
+        resp = client.delete(f"/api/v1/jobs/{job_id}", headers=auth_headers)
+        assert resp.status_code == status.HTTP_204_NO_CONTENT
+        mock_revoke.assert_called_once_with("celery-task-123", terminate=True)
+
+        # Cancelling an already-CANCELLED terminal job returns 400
+        again = client.delete(f"/api/v1/jobs/{job_id}", headers=auth_headers)
+        assert again.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_update_job_status_populates_timestamps_errors_and_respects_cancelled(
+        self, db, test_project
+    ):
+        from app.workers.tasks import update_job_status
+
+        job = TrainingJob(
+            id=uuid.uuid4(),
+            project_id=uuid.UUID(test_project["id"]),
+            stage="train",
+            status="PENDING",
+            progress=0,
+            config_json={},
+            metrics_json={"celery_task_id": "t-1"},
+        )
+        db.add(job)
+        db.commit()
+
+        # RUNNING sets started_at
+        assert update_job_status(db, str(job.id), "RUNNING", progress=25) is True
+        db.refresh(job)
+        assert job.started_at is not None
+        assert job.completed_at is None
+
+        # FAILED sets completed_at and error_message
+        assert (
+            update_job_status(
+                db, str(job.id), "FAILED", progress=0, result_data={"error": "boom"}
+            )
+            is True
+        )
+        db.refresh(job)
+        assert job.completed_at is not None
+        assert job.error_message == "boom"
+        assert job.metrics_json["celery_task_id"] == "t-1"
+
+        # CANCELLED cannot be overwritten by worker
+        job.status = "CANCELLED"
+        db.commit()
+        assert update_job_status(db, str(job.id), "SUCCESS", progress=100) is False
+        db.refresh(job)
+        assert job.status == "CANCELLED"

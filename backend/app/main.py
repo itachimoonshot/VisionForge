@@ -1,14 +1,24 @@
 """
 FastAPI application entry point.
 """
+from contextlib import asynccontextmanager
+import os
+import sys
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
-import sys
 
 from app.config import settings
 from app.database import init_db
 from app.middleware import RateLimitMiddleware, AuthRateLimitMiddleware
+
+_INSECURE_SECRET_KEYS = frozenset({
+    "dev-secret-key-change-in-production",
+    "your-super-secret-key-change-in-production",
+    "changeme",
+    "secret",
+})
 
 # Configure loguru
 logger.remove()
@@ -18,11 +28,50 @@ logger.add(
     format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
 )
 
+
+def _validate_security_settings() -> None:
+    """Reject insecure default SECRET_KEY in production (DEBUG=False)."""
+    if os.getenv("TESTING"):
+        return
+    if settings.SECRET_KEY in _INSECURE_SECRET_KEYS or len(settings.SECRET_KEY) < 16:
+        if not settings.DEBUG:
+            raise RuntimeError(
+                "Refusing to start with an insecure default SECRET_KEY when DEBUG=False. "
+                "Set a strong random SECRET_KEY environment variable."
+            )
+        logger.warning(
+            "Using insecure default SECRET_KEY (allowed only because DEBUG=True). "
+            "Set a strong SECRET_KEY before deploying to production."
+        )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize and clean up application services."""
+    logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION}")
+    logger.info(f"Debug mode: {settings.DEBUG}")
+
+    _validate_security_settings()
+
+    # Initialize database (skip in test mode - handled by fixtures)
+    if not os.getenv("TESTING"):
+        try:
+            init_db()
+            logger.info("Database initialized successfully")
+        except Exception as e:
+            logger.error(f"Database initialization failed: {e}")
+
+    yield
+
+    logger.info("Shutting down API server")
+
+
 # Create FastAPI app
 app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
     debug=settings.DEBUG,
+    lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc",
     description="""
@@ -107,7 +156,6 @@ app.add_middleware(
 # requests: job polling every few seconds, preview-image grids (one request
 # per image), and screen navigation. 60/min throttled real usage into 429s.
 # Tune down for public/multi-tenant deployments via env.
-import os
 if not os.getenv("TESTING"):
     app.add_middleware(
         RateLimitMiddleware,
@@ -121,27 +169,6 @@ if not os.getenv("TESTING"):
         login_attempts_per_minute=int(os.getenv("AUTH_RATE_LIMIT_LOGIN", "20")),
         register_attempts_per_minute=int(os.getenv("AUTH_RATE_LIMIT_REGISTER", "10"))
     )
-
-
-@app.on_event("startup")
-async def startup_event():
-    """Initialize services on startup."""
-    logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION}")
-    logger.info(f"Debug mode: {settings.DEBUG}")
-
-    # Initialize database (skip in test mode - handled by fixtures)
-    if not os.getenv("TESTING"):
-        try:
-            init_db()
-            logger.info("Database initialized successfully")
-        except Exception as e:
-            logger.error(f"Database initialization failed: {e}")
-
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    """Cleanup on shutdown."""
-    logger.info("Shutting down API server")
 
 
 @app.get("/")

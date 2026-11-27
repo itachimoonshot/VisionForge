@@ -33,7 +33,7 @@ class Settings(BaseSettings):
 
     # File Upload
     MAX_UPLOAD_SIZE_MB: int = 500
-    ALLOWED_EXTENSIONS: list[str] = [".blend", ".obj", ".stl", ".fbx"]
+    ALLOWED_EXTENSIONS: list[str] = [".blend", ".obj", ".stl", ".fbx", ".step", ".stp"]
     UPLOAD_DIR: str = "storage/uploads"
 
     # Storage

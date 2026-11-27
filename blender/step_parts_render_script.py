@@ -61,7 +61,10 @@ def import_parts():
     imported = []
     for part in PARTS:
         before = set(bpy.data.objects)
-        bpy.ops.wm.stl_import(filepath=part["stl_path"])
+        if hasattr(bpy.ops.wm, "stl_import"):
+            bpy.ops.wm.stl_import(filepath=part["stl_path"])
+        else:
+            bpy.ops.import_mesh.stl(filepath=part["stl_path"])
         new_objs = [o for o in bpy.data.objects if o not in before]
         for obj in new_objs:
             obj.name = part["name"]
@@ -138,7 +141,9 @@ def ensure_lights():
 def setup_eevee():
     scene = bpy.context.scene
     scene.render.engine = (
-        "BLENDER_EEVEE" if bpy.app.version >= (5, 0, 0) else "BLENDER_EEVEE_NEXT"
+        "BLENDER_EEVEE_NEXT"
+        if (4, 2, 0) <= bpy.app.version < (5, 0, 0)
+        else "BLENDER_EEVEE"
     )
     scene.render.resolution_x = RESOLUTION_X
     scene.render.resolution_y = RESOLUTION_Y
@@ -168,15 +173,24 @@ def randomize_camera(cam, look_at=None, r_range=(3.5, 6.0)):
     cam.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 
 
-def randomize_lights():
+def capture_base_lights():
+    return {
+        obj.name: (obj.data.energy, obj.rotation_euler.copy())
+        for obj in bpy.data.objects
+        if obj.type == "LIGHT"
+    }
+
+
+def randomize_lights(base_lights):
     for obj in bpy.data.objects:
-        if obj.type != "LIGHT":
+        if obj.type != "LIGHT" or obj.name not in base_lights:
             continue
-        obj.data.energy *= random.uniform(0.85, 1.20)
+        base_energy, base_rot = base_lights[obj.name]
+        obj.data.energy = base_energy * random.uniform(0.80, 1.25)
         obj.rotation_euler = (
-            obj.rotation_euler[0] + math.radians(random.uniform(-10, 10)),
-            obj.rotation_euler[1] + math.radians(random.uniform(-10, 10)),
-            obj.rotation_euler[2] + math.radians(random.uniform(-15, 15)),
+            base_rot[0] + math.radians(random.uniform(-10, 10)),
+            base_rot[1] + math.radians(random.uniform(-10, 10)),
+            base_rot[2] + math.radians(random.uniform(-15, 15)),
         )
 
 
@@ -280,6 +294,7 @@ def main():
 
     cam = ensure_camera()
     ensure_lights()
+    base_lights = capture_base_lights()
     setup_eevee()
     scene = bpy.context.scene
 
@@ -300,7 +315,7 @@ def main():
             tgt = next((o for o in visible if o is not base_obj), visible[0])
             randomize_camera(cam, look_at=world_bbox_center(tgt),
                              r_range=(2.0, 4.0))
-        randomize_lights()
+        randomize_lights(base_lights)
 
         img_path = OUTPUT_DIR / f"render_{i:04d}.png"
         scene.render.filepath = str(img_path)

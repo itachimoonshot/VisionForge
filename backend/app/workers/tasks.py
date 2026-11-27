@@ -5,6 +5,7 @@ import os
 import json
 import time
 import asyncio
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from celery import Task
@@ -21,7 +22,7 @@ from app.models.user import User
 from app.blender.runner import BlenderRunner
 from app.blender.config import BlenderRenderConfig, get_blender_path
 from app.services.webhooks import webhook_service
-from app.services.storage import STEP_EXTENSIONS
+from app.services.storage import STEP_EXTENSIONS, MESH_EXTENSIONS
 from app.services.step_parser import STEPParser
 from app.config import get_settings
 
@@ -63,10 +64,16 @@ def get_user_webhook_urls(db: Session, project_id: str) -> List[str]:
         return []
 
     user = db.query(User).filter(User.id == project.user_id).first()
-    if not user or not user.webhook_urls:
+    if not user or not user.webhook_urls or not isinstance(user.webhook_urls, list):
         return []
 
-    return user.webhook_urls if isinstance(user.webhook_urls, list) else []
+    urls: List[str] = []
+    for item in user.webhook_urls:
+        if isinstance(item, str) and item.strip():
+            urls.append(item.strip())
+        elif isinstance(item, dict) and item.get("url"):
+            urls.append(str(item["url"]).strip())
+    return urls
 
 
 def send_webhook_notification(
@@ -120,34 +127,60 @@ def send_webhook_notification(
         logger.error(f"Error sending webhook notification for job {job_id}: {e}")
 
 
-def update_job_status(
-    db: Session, job_id: str, status: str, progress: int = None, result_data: Dict[str, Any] = None
-):
-    """
-    Update job status in database.
+TERMINAL_STATUSES = frozenset({"SUCCESS", "FAILED", "CANCELLED"})
 
-    Args:
-        db: Database session
-        job_id: UUID of the job
-        status: New status (PENDING, RUNNING, SUCCESS, FAILED)
-        progress: Progress percentage (0-100)
-        result_data: Optional result data to store
+
+def update_job_status(
+    db: Session,
+    job_id: str,
+    status: str,
+    progress: int = None,
+    result_data: Dict[str, Any] = None,
+    error_message: Optional[str] = None,
+) -> bool:
     """
-    job = db.query(TrainingJob).filter(TrainingJob.id == job_id).first()
-    if job:
-        job.status = status
-        if progress is not None:
-            job.progress = progress
-        if result_data:
-            # Merge result_data into metrics_json (preserving celery_task_id)
-            if job.metrics_json:
-                merged = dict(job.metrics_json)  # Create a copy
-                merged.update(result_data)
-                job.metrics_json = merged  # Assign new dict to trigger SQLAlchemy change detection
-            else:
-                job.metrics_json = result_data
-        db.commit()
-        logger.info(f"Job {job_id} status updated: {status} (progress: {progress}%)")
+    Update job status, timestamps, error_message, and metrics in database.
+
+    Does not overwrite a job that has already been marked CANCELLED.
+
+    Returns:
+        True if updated, False if job was missing or already CANCELLED.
+    """
+    uid = UUID(job_id) if isinstance(job_id, str) else job_id
+    job = db.query(TrainingJob).filter(TrainingJob.id == uid).first()
+    if not job:
+        return False
+
+    # Refresh to see concurrent API cancellation
+    db.refresh(job)
+    if job.status == "CANCELLED" and status != "CANCELLED":
+        logger.info(f"Job {job_id} is CANCELLED; ignoring status update to {status}")
+        return False
+
+    now = datetime.utcnow()
+    job.status = status
+    if status == "RUNNING" and job.started_at is None:
+        job.started_at = now
+    if status in TERMINAL_STATUSES:
+        job.completed_at = now
+
+    if progress is not None:
+        job.progress = progress
+
+    if error_message is not None:
+        job.error_message = str(error_message)
+    elif status == "FAILED" and result_data and result_data.get("error"):
+        job.error_message = str(result_data["error"])
+
+    if result_data:
+        # Merge result_data into metrics_json (preserving celery_task_id)
+        merged = dict(job.metrics_json or {})
+        merged.update(result_data)
+        job.metrics_json = merged  # Assign new dict to trigger SQLAlchemy change detection
+
+    db.commit()
+    logger.info(f"Job {job_id} status updated: {status} (progress: {progress}%)")
+    return True
 
 
 def resolve_training_class_names(
@@ -279,6 +312,7 @@ def render_synthetic_data(
         # ── Branch on file type ───────────────────────────────────────────────
         file_ext = Path(project.file_path).suffix.lower()
         is_step  = file_ext in STEP_EXTENSIONS
+        is_mesh  = file_ext in MESH_EXTENSIONS
 
         if is_step:
             render_result, extra = _run_step_pipeline(
@@ -291,8 +325,25 @@ def render_synthetic_data(
                 blender_path=blender_path,
                 project_metadata=project.metadata_json,
             )
+        elif is_mesh:
+            extra = {}
+
+            def _progress(p: int):
+                update_job_status(self.db, job_id, "RUNNING", progress=p)
+
+            runner = BlenderRunner(blender_path=blender_path, progress_callback=_progress)
+            render_result = runner.render_mesh_geometry(
+                mesh_file_path=project.file_path,
+                output_dir=str(output_dir),
+                config=render_config,
+                project_metadata=project.metadata_json,
+            )
+            if render_result.class_names:
+                extra["class_names"] = render_result.class_names
+            if render_result.class_map_source:
+                extra["class_map_source"] = render_result.class_map_source
         else:
-            extra: Dict[str, Any] = {}
+            extra = {}
 
             def _progress(p: int):
                 update_job_status(self.db, job_id, "RUNNING", progress=p)
@@ -619,13 +670,33 @@ def train_yolo_model(
             return {"status": "failed", "error": error_msg}
 
         # Get dataset directory from render job (stored in metrics_json)
-        dataset_dir = Path(render_job.metrics_json.get("output_dir"))
+        output_dir_val = render_job.metrics_json.get("output_dir")
+        if not output_dir_val:
+            error_msg = "Render job has no output_dir recorded"
+            logger.error(error_msg)
+            update_job_status(
+                self.db, job_id, "FAILED", progress=0,
+                result_data={"error": error_msg},
+                error_message=error_msg,
+            )
+            send_webhook_notification(
+                db=self.db, job_id=job_id, job_type="train",
+                status="FAILED", error_message=error_msg,
+            )
+            return {"status": "failed", "error": error_msg}
+
+        dataset_dir = Path(output_dir_val)
         if not dataset_dir.exists():
             error_msg = f"Dataset directory not found: {dataset_dir}"
             logger.error(error_msg)
             update_job_status(
                 self.db, job_id, "FAILED", progress=0,
-                result_data={"error": error_msg}
+                result_data={"error": error_msg},
+                error_message=error_msg,
+            )
+            send_webhook_notification(
+                db=self.db, job_id=job_id, job_type="train",
+                status="FAILED", error_message=error_msg,
             )
             return {"status": "failed", "error": error_msg}
 
@@ -709,6 +780,10 @@ def train_yolo_model(
 
             update_job_status(self.db, job_id, "SUCCESS", progress=100, result_data=result)
             logger.info(f"Training completed successfully: {result}")
+            send_webhook_notification(
+                db=self.db, job_id=job_id, job_type="train",
+                status="SUCCESS", result_data=result,
+            )
             return result
         else:
             error_msg = training_result.error_message or "Training failed"
@@ -720,7 +795,12 @@ def train_yolo_model(
                     "error": error_msg,
                     "training_log": training_result.training_log,
                     "epochs_completed": training_result.epochs_completed,
-                }
+                },
+                error_message=error_msg,
+            )
+            send_webhook_notification(
+                db=self.db, job_id=job_id, job_type="train",
+                status="FAILED", error_message=error_msg,
             )
             return {
                 "status": "failed",
@@ -734,6 +814,11 @@ def train_yolo_model(
 
         update_job_status(
             self.db, job_id, "FAILED", progress=0,
-            result_data={"error": error_msg}
+            result_data={"error": error_msg},
+            error_message=error_msg,
+        )
+        send_webhook_notification(
+            db=self.db, job_id=job_id, job_type="train",
+            status="FAILED", error_message=error_msg,
         )
         return {"status": "failed", "error": error_msg}

@@ -86,6 +86,7 @@ class YOLOTrainer:
         self.model = None
         self.data_yaml_path: Optional[Path] = None
         self.dataset_stats: Optional[Dict] = None
+        self._epochs_completed: int = 0
 
     def train(
         self,
@@ -270,6 +271,19 @@ class YOLOTrainer:
 
         logger.debug(f"Training arguments: {train_args}")
 
+        # Register per-epoch progress callback (30% -> 90%)
+        self._epochs_completed = 0
+        total_epochs = max(1, self.config.epochs)
+
+        def _on_fit_epoch_end(trainer_obj):
+            current_epoch = getattr(trainer_obj, "epoch", self._epochs_completed) + 1
+            self._epochs_completed = current_epoch
+            pct = 30 + int(min(1.0, current_epoch / total_epochs) * 60)
+            self._update_progress(pct, f"Epoch {current_epoch}/{total_epochs}")
+
+        if hasattr(self.model, "add_callback"):
+            self.model.add_callback("on_fit_epoch_end", _on_fit_epoch_end)
+
         # Execute training
         results = self.model.train(**train_args)
 
@@ -321,18 +335,22 @@ class YOLOTrainer:
 
         # Extract final metrics
         try:
+            rd = training_results.results_dict
             final_metrics = {
-                "precision": float(training_results.results_dict.get("metrics/precision(B)", 0)),
-                "recall": float(training_results.results_dict.get("metrics/recall(B)", 0)),
-                "mAP50": float(training_results.results_dict.get("metrics/mAP50(B)", 0)),
-                "mAP50-95": float(training_results.results_dict.get("metrics/mAP50-95(B)", 0)),
+                "precision": float(rd.get("metrics/precision(B)", 0)),
+                "recall": float(rd.get("metrics/recall(B)", 0)),
+                "mAP50": float(rd.get("metrics/mAP50(B)", 0)),
+                "mAP50-95": float(rd.get("metrics/mAP50-95(B)", 0)),
             }
+            if "metrics/mAP50(M)" in rd:
+                final_metrics["mask_mAP50"] = float(rd.get("metrics/mAP50(M)", 0))
+                final_metrics["mask_mAP50-95"] = float(rd.get("metrics/mAP50-95(M)", 0))
         except Exception as e:
             logger.warning(f"Failed to extract metrics: {e}")
             final_metrics = {}
 
-        # Get number of epochs completed
-        epochs_completed = self.config.epochs  # Ultralytics completes all epochs unless early stopped
+        # Get number of epochs actually completed (handles early stopping)
+        epochs_completed = self._epochs_completed or self.config.epochs
 
         # Find best epoch (if available)
         best_epoch = None
@@ -341,6 +359,12 @@ class YOLOTrainer:
             best_epoch = training_results.best_epoch
         except AttributeError:
             logger.debug("Best epoch not available in results")
+
+        resolved_class_names = (
+            self.config.class_names
+            or (self.dataset_stats.get("class_names") if self.dataset_stats else None)
+            or []
+        )
 
         return TrainingResult(
             success=True,
@@ -352,7 +376,7 @@ class YOLOTrainer:
             training_time_seconds=training_time,
             model_size=self.config.model,
             num_classes=self.dataset_stats.get("num_classes", 0) if self.dataset_stats else 0,
-            class_names=self.config.class_names or [],
+            class_names=resolved_class_names,
             output_dir=str(self.output_dir),
             error_message=None,
             training_log=None,

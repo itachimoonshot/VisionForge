@@ -2,16 +2,22 @@
 Monitoring and health check endpoints for production observability.
 """
 from fastapi import APIRouter, Depends, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 import redis
 import psutil
-import torch
 from datetime import datetime, timedelta
 from typing import Dict, Any
 from loguru import logger
 
-from app.api.deps import get_db
+try:
+    import torch
+except ImportError:
+    torch = None
+
+from app.api.deps import get_db, get_current_active_user
+from app.models.user import User
 from app.config import settings
 
 router = APIRouter()
@@ -34,7 +40,10 @@ def health_check():
 
 
 @router.get("/health/detailed")
-def detailed_health_check(db: Session = Depends(get_db)):
+def detailed_health_check(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     """
     Detailed health check with dependency status.
 
@@ -87,8 +96,12 @@ def detailed_health_check(db: Session = Depends(get_db)):
 
     # Check GPU
     try:
-        gpu_available = torch.cuda.is_available()
-        if gpu_available:
+        if torch is None:
+            health_status["checks"]["gpu"] = {
+                "status": "degraded",
+                "message": "PyTorch not installed, GPU check unavailable"
+            }
+        elif torch.cuda.is_available():
             gpu_name = torch.cuda.get_device_name(0)
             gpu_memory = torch.cuda.get_device_properties(0).total_memory / (1024**3)
             health_status["checks"]["gpu"] = {
@@ -161,7 +174,10 @@ def detailed_health_check(db: Session = Depends(get_db)):
 
 
 @router.get("/metrics")
-def get_metrics(db: Session = Depends(get_db)):
+def get_metrics(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
     """
     Get system metrics for monitoring.
 
@@ -176,8 +192,8 @@ def get_metrics(db: Session = Depends(get_db)):
 
     # System metrics
     try:
-        # CPU
-        cpu_percent = psutil.cpu_percent(interval=1)
+        # CPU (non-blocking)
+        cpu_percent = psutil.cpu_percent(interval=None)
         metrics["system"]["cpu_percent"] = cpu_percent
         metrics["system"]["cpu_count"] = psutil.cpu_count()
 
@@ -194,11 +210,9 @@ def get_metrics(db: Session = Depends(get_db)):
         metrics["system"]["disk_percent"] = disk.percent
 
         # GPU
-        if torch.cuda.is_available():
+        if torch is not None and torch.cuda.is_available():
             metrics["system"]["gpu_available"] = True
             metrics["system"]["gpu_name"] = torch.cuda.get_device_name(0)
-            # Note: Getting current GPU memory usage requires nvidia-ml-py3
-            # metrics["system"]["gpu_memory_used_mb"] = ...
         else:
             metrics["system"]["gpu_available"] = False
 
@@ -273,8 +287,7 @@ def readiness_check(db: Session = Depends(get_db)):
 
     except Exception as e:
         logger.error(f"Readiness check failed: {e}")
-        from fastapi import Response
-        return Response(
+        return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
                 "status": "not_ready",

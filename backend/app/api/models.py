@@ -1,12 +1,16 @@
 """
 Models API endpoints - Manage trained YOLO models.
 """
+import os
+import tempfile
 import uuid
 import math
+import zipfile
 from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
+from starlette.background import BackgroundTask
 from sqlalchemy.orm import Session
 from loguru import logger
 
@@ -23,6 +27,46 @@ from app.schemas.model import (
 from app.training.runner import YOLOTrainer
 
 router = APIRouter()
+
+ALLOWED_EXPORT_FORMATS = frozenset({"onnx", "tflite", "coreml", "torchscript"})
+_EXPORT_GLOB_PATTERNS = {
+    "onnx": "*.onnx",
+    "tflite": "*.tflite",
+    "torchscript": "*.torchscript",
+    "coreml": "*.mlpackage",
+}
+
+
+def _path_size_bytes(path: Path) -> int:
+    if path.is_dir():
+        return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+    return path.stat().st_size
+
+
+def _zip_directory_to_temp(directory: Path, prefix: str) -> str:
+    tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False, prefix=prefix)
+    tmp_path = tmp.name
+    tmp.close()
+    try:
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(directory.rglob("*")):
+                if item.is_file():
+                    arcname = f"{directory.name}/{item.relative_to(directory)}"
+                    zf.write(item, arcname=arcname)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
+def _unlink_silent(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def _create_model_response(job: TrainingJob) -> ModelResponse:
@@ -165,7 +209,7 @@ def get_model(
 @router.get("/{model_id}/download")
 def download_model(
     model_id: uuid.UUID,
-    weights_type: str = Query("best", regex="^(best|last)$", description="Weights to download (best or last)"),
+    weights_type: str = Query("best", pattern="^(best|last)$", description="Weights to download (best or last)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -318,8 +362,16 @@ def export_model(
             **export_kwargs,
         )
 
-        # Get file size
-        file_size_mb = export_path.stat().st_size / (1024 * 1024)
+        # Compute file or package directory size
+        file_size_mb = _path_size_bytes(export_path) / (1024 * 1024)
+
+        # Persist exported artifact path in metrics_json for reliable download lookup
+        updated_metrics = dict(job.metrics_json or {})
+        exports_map = dict(updated_metrics.get("exports") or {})
+        exports_map[export_request.format] = str(export_path)
+        updated_metrics["exports"] = exports_map
+        job.metrics_json = updated_metrics
+        db.commit()
 
         logger.info(f"Model exported successfully to {export_path}")
 
@@ -366,6 +418,13 @@ def download_exported_model(
     Raises:
         HTTPException: If model or exported file not found
     """
+    fmt = format.lower()
+    if fmt not in ALLOWED_EXPORT_FORMATS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid export format '{format}'. Supported: {', '.join(sorted(ALLOWED_EXPORT_FORMATS))}",
+        )
+
     job = (
         db.query(TrainingJob)
         .filter(
@@ -389,38 +448,50 @@ def download_exported_model(
             detail="Not authorized to access this model",
         )
 
-    # Get output directory
+    # Prefer recorded export path from metrics_json["exports"]
     result_data = job.result_data or {}
-    output_dir = Path(result_data.get("output_dir", "models"))
+    exported_file: Optional[Path] = None
+    recorded_path = (result_data.get("exports") or {}).get(fmt)
+    if recorded_path:
+        candidate = Path(recorded_path)
+        if candidate.exists():
+            exported_file = candidate
 
-    # Find exported model file
-    # Look in runs directory for exported model
-    runs_dir = output_dir / "runs"
-    if runs_dir.exists():
-        # Search for exported model with this format
-        exported_files = list(runs_dir.rglob(f"*.{format}"))
+    if exported_file is None:
+        output_dir = Path(result_data.get("output_dir", "models"))
+        runs_dir = output_dir / "runs"
+        if not runs_dir.exists():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Exported models directory not found",
+            )
+        pattern = _EXPORT_GLOB_PATTERNS[fmt]
+        exported_files = list(runs_dir.rglob(pattern))
         if not exported_files:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"No exported {format} model found. Please export first.",
+                detail=f"No exported {fmt} model found. Please export first.",
             )
-
-        # Use the most recent export
         exported_file = max(exported_files, key=lambda p: p.stat().st_mtime)
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Exported models directory not found",
+
+    # CoreML (.mlpackage) is a directory bundle — zip it on the fly and clean up after send
+    if exported_file.is_dir():
+        zip_path = _zip_directory_to_temp(exported_file, prefix=f"export_{model_id}_{fmt}_")
+        filename = f"model_{model_id}.{fmt}.zip"
+        return FileResponse(
+            path=zip_path,
+            media_type="application/zip",
+            filename=filename,
+            background=BackgroundTask(_unlink_silent, zip_path),
         )
 
-    # Return file
-    filename = f"model_{model_id}.{format}"
+    filename = f"model_{model_id}.{fmt}"
     media_type = {
         "onnx": "application/octet-stream",
         "tflite": "application/octet-stream",
         "torchscript": "application/octet-stream",
-        "coreml": "application/zip",  # CoreML is packaged
-    }.get(format, "application/octet-stream")
+        "coreml": "application/zip",
+    }.get(fmt, "application/octet-stream")
 
     return FileResponse(
         path=str(exported_file),
@@ -481,8 +552,6 @@ def download_model_labels(
     One label per line, ordered by class index. Intended to be saved
     alongside the TFLite model so the inference engine can load it.
     """
-    import tempfile
-
     job = (
         db.query(TrainingJob)
         .filter(
@@ -508,15 +577,9 @@ def download_model_labels(
             detail="No class names recorded for this model",
         )
 
-    # Write to a temp file and stream it back
-    tmp = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".txt", delete=False, prefix=f"labels_{model_id}_"
-    )
-    tmp.write("\n".join(class_names))
-    tmp.close()
-
-    return FileResponse(
-        path=tmp.name,
-        media_type="text/plain",
-        filename=f"labels_{model_id}.txt",
+    return PlainTextResponse(
+        content="\n".join(class_names) + "\n",
+        headers={
+            "Content-Disposition": f'attachment; filename="labels_{model_id}.txt"'
+        },
     )

@@ -45,7 +45,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             lambda: (burst_size, time.time())
         )
 
-        # Cleanup task
+        # Periodic lazy eviction state (prevents unbounded IP dict growth)
+        self._last_eviction: float = time.time()
+        self._eviction_interval: float = 300.0
+        self._bucket_ttl: float = 600.0
+        self._max_buckets: int = 10000
         self._cleanup_task = None
 
     async def dispatch(self, request: Request, call_next):
@@ -113,6 +117,28 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # Fall back to direct client IP
         return request.client.host if request.client else "unknown"
 
+    def _evict_stale_buckets(self, current_time: float) -> int:
+        """Evict stale entries from self.buckets when interval or cap is reached."""
+        if (
+            current_time - self._last_eviction < self._eviction_interval
+            and len(self.buckets) <= self._max_buckets
+        ):
+            return 0
+        self._last_eviction = current_time
+        old_ips = [
+            ip
+            for ip, (_, last_update) in list(self.buckets.items())
+            if current_time - last_update > self._bucket_ttl
+        ]
+        for ip in old_ips:
+            self.buckets.pop(ip, None)
+        if len(self.buckets) > self._max_buckets:
+            # Drop oldest entries if still above cap
+            oldest = sorted(self.buckets.items(), key=lambda kv: kv[1][1])
+            for ip, _ in oldest[: len(self.buckets) - self._max_buckets]:
+                self.buckets.pop(ip, None)
+        return len(old_ips)
+
     def _check_rate_limit(self, client_ip: str) -> Tuple[bool, int]:
         """
         Check if request is allowed under rate limit.
@@ -129,10 +155,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             (allowed, retry_after_seconds)
         """
         current_time = time.time()
+        self._evict_stale_buckets(current_time)
         tokens, last_update = self.buckets[client_ip]
 
-        # Calculate tokens to add since last update
-        time_passed = current_time - last_update
+        # Calculate tokens to add since last update (clamp >= 0 for newly created buckets)
+        time_passed = max(0.0, current_time - last_update)
         tokens_to_add = time_passed * (self.requests_per_minute / 60.0)
         tokens = min(self.burst_size, tokens + tokens_to_add)
 
@@ -199,6 +226,10 @@ class AuthRateLimitMiddleware(BaseHTTPMiddleware):
         self.register_buckets: Dict[str, Tuple[float, float]] = defaultdict(
             lambda: (register_attempts_per_minute, time.time())
         )
+        self._last_eviction: float = time.time()
+        self._eviction_interval: float = 300.0
+        self._bucket_ttl: float = 600.0
+        self._max_buckets: int = 10000
 
     async def dispatch(self, request: Request, call_next):
         """Process auth requests with strict rate limiting."""
@@ -255,6 +286,22 @@ class AuthRateLimitMiddleware(BaseHTTPMiddleware):
             self.register_attempts_per_minute
         )
 
+    def _evict_stale(self, buckets: Dict, current_time: float) -> None:
+        if (
+            current_time - self._last_eviction < self._eviction_interval
+            and len(buckets) <= self._max_buckets
+        ):
+            return
+        self._last_eviction = current_time
+        for b in (self.login_buckets, self.register_buckets):
+            old_ips = [
+                ip
+                for ip, (_, last_update) in list(b.items())
+                if current_time - last_update > self._bucket_ttl
+            ]
+            for ip in old_ips:
+                b.pop(ip, None)
+
     def _check_bucket(
         self,
         buckets: Dict,
@@ -263,10 +310,11 @@ class AuthRateLimitMiddleware(BaseHTTPMiddleware):
     ) -> Tuple[bool, int]:
         """Check rate limit for a specific bucket."""
         current_time = time.time()
+        self._evict_stale(buckets, current_time)
         tokens, last_update = buckets[client_ip]
 
-        # Calculate tokens to add
-        time_passed = current_time - last_update
+        # Calculate tokens to add (clamp >= 0 for newly created buckets)
+        time_passed = max(0.0, current_time - last_update)
         tokens_to_add = time_passed * (rate / 60.0)
         tokens = min(rate, tokens + tokens_to_add)
 

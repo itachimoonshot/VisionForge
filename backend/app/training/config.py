@@ -3,7 +3,7 @@ YOLO training configuration schemas and constants.
 """
 from typing import Dict, Optional, List
 from enum import Enum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # Default model variants
@@ -216,8 +216,8 @@ class YOLOTrainingConfig(BaseModel):
         description="Custom class names (auto-detected if None)"
     )
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "model": "yolo11n-seg.pt",
                 "epochs": 50,
@@ -228,6 +228,7 @@ class YOLOTrainingConfig(BaseModel):
                 "augment": True
             }
         }
+    )
 
 
 class TrainingResult(BaseModel):
@@ -260,8 +261,8 @@ class TrainingResult(BaseModel):
     error_message: Optional[str] = Field(None, description="Error message if failed")
     training_log: Optional[str] = Field(None, description="Training log excerpt")
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "success": True,
                 "model_path": "runs/segment/train/weights/last.pt",
@@ -280,6 +281,7 @@ class TrainingResult(BaseModel):
                 "output_dir": "models/project_uuid/train_001"
             }
         }
+    )
 
 
 class ModelExportConfig(BaseModel):
@@ -324,8 +326,8 @@ class ModelExportConfig(BaseModel):
         description="Batch size for export"
     )
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "format": "tflite",
                 "imgsz": 640,
@@ -333,6 +335,7 @@ class ModelExportConfig(BaseModel):
                 "int8": True
             }
         }
+    )
 
 
 class ModelMetadata(BaseModel):
@@ -366,8 +369,8 @@ class ModelMetadata(BaseModel):
         description="Available export formats"
     )
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "model_id": "model_uuid",
                 "project_id": "project_uuid",
@@ -385,3 +388,4 @@ class ModelMetadata(BaseModel):
                 "exported_formats": ["onnx", "tflite"]
             }
         }
+    )

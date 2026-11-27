@@ -69,8 +69,8 @@ def add_webhook(
     Raises:
         HTTPException: If webhook URL already exists
     """
-    # Get current webhook URLs
-    webhook_urls = current_user.webhook_urls if current_user.webhook_urls else []
+    # Copy list so SQLAlchemy detects JSONB mutation on reassignment
+    webhook_urls = list(current_user.webhook_urls) if current_user.webhook_urls else []
 
     # Check if URL already exists
     url_str = str(webhook_data.url)
@@ -123,7 +123,7 @@ def update_webhook(
     Raises:
         HTTPException: If webhook index is invalid
     """
-    webhook_urls = current_user.webhook_urls if current_user.webhook_urls else []
+    webhook_urls = list(current_user.webhook_urls) if current_user.webhook_urls else []
 
     if webhook_index < 0 or webhook_index >= len(webhook_urls):
         raise HTTPException(
@@ -131,10 +131,12 @@ def update_webhook(
             detail=f"Webhook index {webhook_index} not found"
         )
 
-    # Get existing webhook
+    # Get existing webhook (copy dict so SQLAlchemy tracks JSONB change)
     existing_webhook = webhook_urls[webhook_index]
     if isinstance(existing_webhook, str):
         existing_webhook = {"url": existing_webhook, "description": None}
+    else:
+        existing_webhook = dict(existing_webhook)
 
     # Update webhook
     if webhook_data.url:
@@ -185,7 +187,7 @@ def delete_webhook(
     Raises:
         HTTPException: If webhook index is invalid
     """
-    webhook_urls = current_user.webhook_urls if current_user.webhook_urls else []
+    webhook_urls = list(current_user.webhook_urls) if current_user.webhook_urls else []
 
     if webhook_index < 0 or webhook_index >= len(webhook_urls):
         raise HTTPException(

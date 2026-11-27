@@ -110,7 +110,7 @@ class TestPreviewEndpoints:
 
         assert response.status_code in (
             status.HTTP_404_NOT_FOUND,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
         )
 
     def test_previews_404_without_render_output(self, client, auth_headers, db, test_project):

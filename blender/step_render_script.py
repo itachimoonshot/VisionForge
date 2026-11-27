@@ -55,7 +55,10 @@ def clear_scene():
 
 def import_stl(path: str):
     """Import STL and return the merged mesh object."""
-    bpy.ops.wm.stl_import(filepath=path)
+    if hasattr(bpy.ops.wm, "stl_import"):
+        bpy.ops.wm.stl_import(filepath=path)
+    else:
+        bpy.ops.import_mesh.stl(filepath=path)
     imported = list(bpy.context.selected_objects)
     if not imported:
         raise RuntimeError(f"STL import returned no objects: {path}")
@@ -155,10 +158,10 @@ def add_lights():
 
 def setup_eevee():
     scene = bpy.context.scene
-    # Blender 5.x: EEVEE Next is now 'BLENDER_EEVEE'
+    # Blender 4.2..4.x uses BLENDER_EEVEE_NEXT; <4.2 and >=5.0 use BLENDER_EEVEE
     scene.render.engine = (
-        'BLENDER_EEVEE' if bpy.app.version >= (5, 0, 0)
-        else 'BLENDER_EEVEE_NEXT'
+        'BLENDER_EEVEE_NEXT' if (4, 2, 0) <= bpy.app.version < (5, 0, 0)
+        else 'BLENDER_EEVEE'
     )
     scene.render.resolution_x = RESOLUTION_X
     scene.render.resolution_y = RESOLUTION_Y
@@ -190,15 +193,24 @@ def randomize_camera(cam):
     cam.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
 
 
-def randomize_lights():
-    """Subtle per-render lighting variation for dataset diversity."""
+def capture_base_lights():
+    return {
+        obj.name: (obj.data.energy, obj.rotation_euler.copy())
+        for obj in bpy.data.objects
+        if obj.type == 'LIGHT'
+    }
+
+
+def randomize_lights(base_lights):
+    """Subtle per-render lighting variation relative to base values (no drift)."""
     for obj in bpy.data.objects:
-        if obj.type == 'LIGHT':
-            obj.data.energy *= random.uniform(0.85, 1.20)
+        if obj.type == 'LIGHT' and obj.name in base_lights:
+            base_energy, base_rot = base_lights[obj.name]
+            obj.data.energy = base_energy * random.uniform(0.80, 1.25)
             obj.rotation_euler = (
-                obj.rotation_euler[0] + math.radians(random.uniform(-10, 10)),
-                obj.rotation_euler[1] + math.radians(random.uniform(-10, 10)),
-                obj.rotation_euler[2] + math.radians(random.uniform(-15, 15)),
+                base_rot[0] + math.radians(random.uniform(-10, 10)),
+                base_rot[1] + math.radians(random.uniform(-10, 10)),
+                base_rot[2] + math.radians(random.uniform(-15, 15)),
             )
 
 # ─── 3-D → 2-D projection + YOLO bbox ───────────────────────────────────────
@@ -289,14 +301,18 @@ def main():
 
     cam = add_camera()
     add_lights()
+    base_lights = capture_base_lights()
     setup_eevee()
+
+    # Map feature_type -> contiguous 0..N-1 index matching CLASS_NAMES and data.yaml nc
+    type_to_idx = {name: idx for idx, name in enumerate(CLASS_NAMES)}
 
     scene = bpy.context.scene
     total_annotations = 0
 
     for i in range(NUM_RENDERS):
         randomize_camera(cam)
-        randomize_lights()
+        randomize_lights(base_lights)
 
         # ── Render ──
         img_path = OUTPUT_DIR / f"render_{i:04d}.png"
@@ -310,7 +326,8 @@ def main():
             if bbox is None:
                 continue
             xc, yc, w, h = bbox
-            lines.append(f"{feat['class_index']} {xc:.6f} {yc:.6f} {w:.6f} {h:.6f}")
+            cls_idx = type_to_idx.get(feat.get("feature_type"), feat["class_index"])
+            lines.append(f"{cls_idx} {xc:.6f} {yc:.6f} {w:.6f} {h:.6f}")
 
         label_path = OUTPUT_DIR / f"render_{i:04d}.txt"
         label_path.write_text("\n".join(lines))

@@ -1,7 +1,7 @@
 """
 Authentication Pydantic schemas.
 """
-from pydantic import BaseModel, EmailStr, ConfigDict
+from pydantic import BaseModel, EmailStr, Field, ConfigDict
 from typing import Optional
 
 
@@ -25,6 +25,13 @@ class Token(BaseModel):
 class TokenData(BaseModel):
     """Data encoded in JWT token."""
     user_id: Optional[str] = None
+    token_type: Optional[str] = None
+
+
+class ChangePasswordRequest(BaseModel):
+    """Password change request."""
+    current_password: str
+    new_password: str = Field(..., min_length=8, description="New password (minimum 8 characters)")
 
 
 class UserLogin(BaseModel):

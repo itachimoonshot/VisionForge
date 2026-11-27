@@ -65,24 +65,29 @@ def create_refresh_token(data: dict) -> str:
     return encoded_jwt
 
 
-def decode_token(token: str) -> Optional[TokenData]:
+def decode_token(token: str, expected_type: Optional[str] = None) -> Optional[TokenData]:
     """
     Decode and verify JWT token.
 
     Args:
         token: JWT token string
+        expected_type: Optional required token type ("access" or "refresh")
 
     Returns:
         TokenData if valid, None otherwise
     """
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        user_id: str = payload.get("sub")
+        user_id: Optional[str] = payload.get("sub")
+        token_type: Optional[str] = payload.get("type")
 
         if user_id is None:
             return None
 
-        return TokenData(user_id=user_id)
+        if expected_type is not None and token_type != expected_type:
+            return None
+
+        return TokenData(user_id=user_id, token_type=token_type)
     except JWTError:
         return None
 
@@ -117,8 +122,19 @@ def get_user_by_email(db: Session, email: str) -> Optional[User]:
 
 def get_user_by_id(db: Session, user_id: str) -> Optional[User]:
     """Get user by ID."""
-    uid = uuid.UUID(user_id) if isinstance(user_id, str) else user_id
+    try:
+        uid = uuid.UUID(user_id) if isinstance(user_id, str) else user_id
+    except (ValueError, AttributeError, TypeError):
+        return None
     return db.query(User).filter(User.id == uid).first()
+
+
+def update_user_password(db: Session, user: User, new_password: str) -> User:
+    """Update a user's password hash."""
+    user.password_hash = get_password_hash(new_password)
+    db.commit()
+    db.refresh(user)
+    return user
 
 
 def create_user(db: Session, email: str, password: str, full_name: Optional[str] = None) -> User:

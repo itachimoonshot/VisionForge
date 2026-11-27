@@ -6,7 +6,7 @@ import sys
 import shutil
 from pathlib import Path
 from typing import Dict, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from loguru import logger
 
 
@@ -231,9 +231,23 @@ class BlenderRenderConfig(BaseModel):
         default=True,
         description="Use GPU acceleration (OptiX/CUDA)"
     )
+    isolation: bool = Field(
+        default=True,
+        description="Enable per-part isolation passes for multi-component STEP assemblies"
+    )
+    base_part: Optional[str] = Field(
+        default=None,
+        description="Optional reference/base part name kept visible during isolation passes"
+    )
+    isolation_full_frac: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=1.0,
+        description="Fraction of renders kept as full-assembly frames when isolation is enabled"
+    )
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "num_renders": 100,
                 "resolution_x": 1920,
@@ -244,6 +258,7 @@ class BlenderRenderConfig(BaseModel):
                 "use_gpu": True
             }
         }
+    )
 
 
 class BlenderExecutionResult(BaseModel):
@@ -260,8 +275,8 @@ class BlenderExecutionResult(BaseModel):
         None, description="How class map was resolved: metadata, desk_preset, or auto"
     )
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "success": True,
                 "output_dir": "datasets/project_uuid/render_001",
@@ -271,3 +286,4 @@ class BlenderExecutionResult(BaseModel):
                 "blender_log": "Rendering completed successfully"
             }
         }
+    )

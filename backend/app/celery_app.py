@@ -7,8 +7,8 @@ from app.config import settings
 # Create Celery app
 celery_app = Celery(
     "yolo_assembly_worker",
-    broker=settings.REDIS_URL,
-    backend=settings.REDIS_URL,
+    broker=settings.CELERY_BROKER_URL or settings.REDIS_URL,
+    backend=settings.CELERY_RESULT_BACKEND or settings.REDIS_URL,
     include=["app.workers.tasks"],  # Auto-discover tasks
 )
 

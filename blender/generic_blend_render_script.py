@@ -31,9 +31,60 @@ NUM_RENDERS = int(os.environ.get("VFORGE_NUM_RENDERS", "15"))
 RESOLUTION_X = int(os.environ.get("VFORGE_RESOLUTION_X", "1920"))
 RESOLUTION_Y = int(os.environ.get("VFORGE_RESOLUTION_Y", "1080"))
 EEVEE_SAMPLES = int(os.environ.get("VFORGE_EEVEE_SAMPLES", "64"))
+FOCAL_LENGTH = int(os.environ.get("VFORGE_FOCAL_LENGTH", "50"))
 CLASS_MAP_PATH = os.environ.get("VFORGE_CLASS_MAP_JSON", "")
+IMPORT_MESH_PATH = os.environ.get("VFORGE_IMPORT_MESH_PATH", "").strip()
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def import_standalone_mesh(mesh_path: str):
+    """Clear scene and import a standalone .obj, .stl, or .fbx mesh file."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ext = Path(mesh_path).suffix.lower()
+    if ext == ".stl":
+        if hasattr(bpy.ops.wm, "stl_import"):
+            bpy.ops.wm.stl_import(filepath=mesh_path)
+        else:
+            bpy.ops.import_mesh.stl(filepath=mesh_path)
+    elif ext == ".obj":
+        if hasattr(bpy.ops.wm, "obj_import"):
+            bpy.ops.wm.obj_import(filepath=mesh_path)
+        else:
+            bpy.ops.import_scene.obj(filepath=mesh_path)
+    elif ext == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=mesh_path)
+    else:
+        raise RuntimeError(f"Unsupported standalone mesh extension: {ext}")
+
+    meshes = [o for o in bpy.data.objects if o.type == "MESH"]
+    if not meshes:
+        raise RuntimeError(f"Mesh import produced no MESH objects: {mesh_path}")
+
+    # Normalize imported mesh(es) to fit a ~2 unit cube at origin
+    mins = Vector((1e18, 1e18, 1e18))
+    maxs = Vector((-1e18, -1e18, -1e18))
+    for obj in meshes:
+        for corner in obj.bound_box:
+            pt = obj.matrix_world @ Vector(corner)
+            mins = Vector(map(min, mins, pt))
+            maxs = Vector(map(max, maxs, pt))
+
+    center = (mins + maxs) * 0.5
+    extent = max(maxs - mins) or 1.0
+    scale = 2.0 / extent
+    for obj in meshes:
+        obj.location = (obj.location - center) * scale
+        obj.scale = obj.scale * scale
+        if not obj.data.materials:
+            mat = bpy.data.materials.new(name=f"VF_Mat_{obj.name}")
+            mat.use_nodes = True
+            bsdf = mat.node_tree.nodes.get("Principled BSDF")
+            if bsdf:
+                bsdf.inputs["Base Color"].default_value = (0.58, 0.60, 0.64, 1.0)
+                bsdf.inputs["Roughness"].default_value = 0.45
+            obj.data.materials.append(mat)
+    bpy.context.view_layer.update()
 
 # Legacy desk preset (mirrors backend/app/blender/class_map.py)
 DESK_OBJ_TO_CLASS = {
@@ -115,7 +166,7 @@ def ensure_camera():
     bpy.ops.object.camera_add(location=(0.0, -4.0, 2.0))
     cam = bpy.context.object
     cam.name = "VF_Camera"
-    cam.data.lens = 50
+    cam.data.lens = FOCAL_LENGTH
     scene.camera = cam
     return cam
 
@@ -137,8 +188,11 @@ def ensure_lights():
 
 def setup_eevee():
     scene = bpy.context.scene
+    # Blender 4.2..4.x renamed EEVEE to BLENDER_EEVEE_NEXT; <4.2 and >=5.0 use BLENDER_EEVEE
     scene.render.engine = (
-        "BLENDER_EEVEE" if bpy.app.version >= (5, 0, 0) else "BLENDER_EEVEE_NEXT"
+        "BLENDER_EEVEE_NEXT"
+        if (4, 2, 0) <= bpy.app.version < (5, 0, 0)
+        else "BLENDER_EEVEE"
     )
     scene.render.resolution_x = RESOLUTION_X
     scene.render.resolution_y = RESOLUTION_Y
@@ -162,15 +216,25 @@ def randomize_camera(cam):
     cam.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 
 
-def randomize_lights():
+def capture_base_lights():
+    """Snapshot each light's initial energy and rotation to prevent drift."""
+    return {
+        obj.name: (obj.data.energy, obj.rotation_euler.copy())
+        for obj in bpy.data.objects
+        if obj.type == "LIGHT"
+    }
+
+
+def randomize_lights(base_lights):
     for obj in bpy.data.objects:
-        if obj.type != "LIGHT":
+        if obj.type != "LIGHT" or obj.name not in base_lights:
             continue
-        obj.data.energy *= random.uniform(0.85, 1.20)
+        base_energy, base_rot = base_lights[obj.name]
+        obj.data.energy = base_energy * random.uniform(0.80, 1.25)
         obj.rotation_euler = (
-            obj.rotation_euler[0] + math.radians(random.uniform(-10, 10)),
-            obj.rotation_euler[1] + math.radians(random.uniform(-10, 10)),
-            obj.rotation_euler[2] + math.radians(random.uniform(-15, 15)),
+            base_rot[0] + math.radians(random.uniform(-10, 10)),
+            base_rot[1] + math.radians(random.uniform(-10, 10)),
+            base_rot[2] + math.radians(random.uniform(-15, 15)),
         )
 
 
@@ -195,6 +259,9 @@ def mesh_yolo_bbox(scene, cam, obj):
 
 
 def main():
+    if IMPORT_MESH_PATH:
+        import_standalone_mesh(IMPORT_MESH_PATH)
+
     meshes = list_mesh_objects()
     mesh_names = [m.name for m in meshes]
     obj_to_class, class_names, source = resolve_class_map(mesh_names)
@@ -219,17 +286,18 @@ def main():
 
     cam = ensure_camera()
     ensure_lights()
+    base_lights = capture_base_lights()
     setup_eevee()
     scene = bpy.context.scene
 
-    # Desk scenes ship with a tuned camera rig — only randomise for auto/generic scenes
-    use_camera_randomisation = source == "auto"
+    # Desk preset ships with its own tuned rig; randomize camera/lights for auto and metadata scenes
+    use_camera_randomisation = source != "desk_preset"
 
     total_annotations = 0
     for i in range(NUM_RENDERS):
         if use_camera_randomisation:
             randomize_camera(cam)
-            randomize_lights()
+            randomize_lights(base_lights)
 
         img_path = OUTPUT_DIR / f"render_{i:04d}.png"
         scene.render.filepath = str(img_path)

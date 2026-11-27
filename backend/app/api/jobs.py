@@ -7,23 +7,28 @@ import uuid
 import math
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 from sqlalchemy import func
 from loguru import logger
 
 from app.api.deps import get_db, get_current_active_user
+from app.blender.config import BlenderRenderConfig
+from app.celery_app import celery_app
 from app.models.user import User
 from app.models.assembly_project import AssemblyProject
 from app.models.training_job import TrainingJob
 from app.schemas.job import JobCreate, JobResponse, JobListResponse
+from app.training.config import YOLOTrainingConfig
 from app.workers.tasks import echo_task, render_synthetic_data, train_yolo_model
 
 router = APIRouter()
 
 TERMINAL_JOB_STATUSES = frozenset({"SUCCESS", "FAILED", "CANCELLED"})
 SSE_POLL_INTERVAL_SECONDS = 1.5
+SSE_KEEPALIVE_INTERVAL_TICKS = 10
 
 
 def _format_sse_event(event: str, data: dict) -> str:
@@ -41,9 +46,17 @@ def _job_progress_payload(job: TrainingJob) -> dict:
     }
 
 
-async def _job_event_generator(job_id: uuid.UUID, session_factory):
-    """Poll TrainingJob and yield SSE progress events until terminal state."""
+async def _job_event_generator(
+    job_id: uuid.UUID, session_factory, request: Optional[Request] = None
+):
+    """Poll TrainingJob and yield SSE progress events until terminal state or disconnect."""
+    last_snapshot: Optional[str] = None
+    idle_ticks = 0
+
     while True:
+        if request is not None and await request.is_disconnected():
+            break
+
         db = session_factory()
         try:
             job = (
@@ -56,7 +69,17 @@ async def _job_event_generator(job_id: uuid.UUID, session_factory):
                 yield _format_sse_event("error", {"message": "Job not found"})
                 break
 
-            yield _format_sse_event("progress", _job_progress_payload(job))
+            payload = _job_progress_payload(job)
+            snapshot = json.dumps(payload, sort_keys=True, default=str)
+            if snapshot != last_snapshot:
+                yield _format_sse_event("progress", payload)
+                last_snapshot = snapshot
+                idle_ticks = 0
+            else:
+                idle_ticks += 1
+                if idle_ticks >= SSE_KEEPALIVE_INTERVAL_TICKS:
+                    yield ": keepalive\n\n"
+                    idle_ticks = 0
 
             if job.status in TERMINAL_JOB_STATUSES:
                 break
@@ -117,6 +140,25 @@ def create_job(
             detail=f"Invalid job type: {job_data.job_type}. Valid types: test, render, train",
         )
 
+    # Validate job config up front so invalid payloads fail fast with 422
+    job_config = job_data.config or {}
+    if job_data.job_type == "render":
+        try:
+            BlenderRenderConfig(**job_config)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid render configuration: {exc.errors()}",
+            )
+    elif job_data.job_type == "train":
+        try:
+            YOLOTrainingConfig(**job_config)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid training configuration: {exc.errors()}",
+            )
+
     # Create job in database
     job_id = uuid.uuid4()
     job = TrainingJob(
@@ -125,7 +167,7 @@ def create_job(
         stage=job_data.job_type,  # Store job_type in stage field
         status="PENDING",
         progress=0,
-        config_json=job_data.config or {},
+        config_json=job_config,
     )
 
     db.add(job)
@@ -136,23 +178,26 @@ def create_job(
     try:
         if job_data.job_type == "test":
             task = echo_task.delay(
-                message=job_data.config.get("message", "Hello from Celery!") if job_data.config else "Hello!",
+                message=job_config.get("message", "Hello from Celery!") if job_config else "Hello!",
                 job_id=str(job_id),
             )
         elif job_data.job_type == "render":
             task = render_synthetic_data.delay(
                 project_id=str(job_data.project_id),
                 job_id=str(job_id),
-                config=job_data.config or {},
+                config=job_config,
             )
         elif job_data.job_type == "train":
             task = train_yolo_model.delay(
                 project_id=str(job_data.project_id),
                 job_id=str(job_id),
-                config=job_data.config or {},
+                config=job_config,
             )
-        # Store Celery task ID in metrics_json
-        job.metrics_json = {"celery_task_id": task.id}
+        # Refresh and merge Celery task ID without clobbering concurrent worker updates
+        db.refresh(job)
+        merged_metrics = dict(job.metrics_json or {})
+        merged_metrics["celery_task_id"] = task.id
+        job.metrics_json = merged_metrics
         db.commit()
         db.refresh(job)
 
@@ -351,7 +396,7 @@ def get_job_preview(
     # Reject anything that isn't a bare PNG filename (no path traversal)
     if Path(filename).name != filename or not filename.endswith(".png"):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Invalid preview filename",
         )
 
@@ -369,6 +414,7 @@ def get_job_preview(
 @router.get("/{job_id}/stream")
 async def stream_job_progress(
     job_id: uuid.UUID,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -400,7 +446,7 @@ async def stream_job_progress(
     session_factory = sessionmaker(bind=db.get_bind())
 
     return StreamingResponse(
-        _job_event_generator(job_id, session_factory),
+        _job_event_generator(job_id, session_factory, request=request),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -417,15 +463,10 @@ def cancel_job(
     current_user: User = Depends(get_current_active_user),
 ):
     """
-    Cancel a job (placeholder for now).
-
-    Args:
-        job_id: UUID of the job
-        db: Database session
-        current_user: Authenticated user
+    Cancel a pending or running job and revoke its Celery task.
 
     Raises:
-        HTTPException: If job not found or unauthorized
+        HTTPException: If job not found, unauthorized, or already in a terminal state
     """
     job = (
         db.query(TrainingJob)
@@ -447,8 +488,21 @@ def cancel_job(
             detail="Not authorized to cancel this job",
         )
 
-    # TODO: Implement actual Celery task cancellation
+    if job.status in TERMINAL_JOB_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot cancel job in {job.status} state",
+        )
+
+    celery_task_id = (job.metrics_json or {}).get("celery_task_id")
+    if celery_task_id:
+        try:
+            celery_app.control.revoke(celery_task_id, terminate=True)
+        except Exception as exc:
+            logger.warning(f"Failed to revoke Celery task {celery_task_id}: {exc}")
+
     job.status = "CANCELLED"
+    job.completed_at = datetime.utcnow()
     db.commit()
 
-    logger.info(f"Job cancelled: {job_id}")
+    logger.info(f"Job cancelled: {job_id} (celery_task={celery_task_id})")

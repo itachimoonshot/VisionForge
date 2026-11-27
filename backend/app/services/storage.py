@@ -2,23 +2,44 @@
 File storage service - Handle file uploads, validation, and storage.
 """
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Optional, Tuple
 from uuid import UUID
-import uuid
 from fastapi import UploadFile, HTTPException, status
 from loguru import logger
 
 from app.config import get_settings
 
 
-# Allowed file types for 3D models
-ALLOWED_EXTENSIONS = {".blend", ".obj", ".stl", ".fbx", ".step", ".stp"}
-MAX_FILE_SIZE = 500 * 1024 * 1024  # 500MB in bytes
+def _get_allowed_extensions() -> set[str]:
+    return {ext.lower() for ext in get_settings().ALLOWED_EXTENSIONS}
+
+
+def _get_max_file_size() -> int:
+    return get_settings().MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+
+# Allowed file types for 3D models (synced with settings.ALLOWED_EXTENSIONS)
+ALLOWED_EXTENSIONS = _get_allowed_extensions()
+MAX_FILE_SIZE = _get_max_file_size()
 
 # STEP formats that go through the feature-recognition pipeline
 STEP_EXTENSIONS = {".step", ".stp"}
+
+# Non-.blend mesh formats supported via Blender import
+MESH_EXTENSIONS = {".obj", ".stl", ".fbx"}
+
+
+def sanitize_download_filename(name: str, fallback: str = "download") -> str:
+    """Sanitize a filename stem for safe Content-Disposition headers."""
+    if not name:
+        return fallback
+    # Strip path separators, quotes, newlines, and control characters
+    cleaned = re.sub(r'[\r\n"\\/]+', "_", name.strip())
+    cleaned = re.sub(r"[^\w\-. ]+", "_", cleaned).strip(" .")
+    return cleaned or fallback
 
 
 class StorageService:
@@ -34,7 +55,7 @@ class StorageService:
         self.base_upload_dir = Path(base_upload_dir)
         self.base_upload_dir.mkdir(parents=True, exist_ok=True)
 
-    def validate_file_type(self, filename: str) -> bool:
+    def validate_file_type(self, filename: Optional[str]) -> bool:
         """
         Validate file extension.
 
@@ -44,8 +65,10 @@ class StorageService:
         Returns:
             True if file type is allowed, False otherwise
         """
-        file_ext = Path(filename).suffix.lower()
-        return file_ext in ALLOWED_EXTENSIONS
+        if not filename:
+            return False
+        file_ext = self.get_file_extension(filename)
+        return file_ext in _get_allowed_extensions()
 
     def validate_file_size(self, file_size: int) -> bool:
         """
@@ -57,9 +80,9 @@ class StorageService:
         Returns:
             True if file size is within limit, False otherwise
         """
-        return file_size <= MAX_FILE_SIZE
+        return file_size <= _get_max_file_size()
 
-    def get_file_extension(self, filename: str) -> str:
+    def get_file_extension(self, filename: Optional[str]) -> str:
         """
         Get file extension from filename.
 
@@ -69,7 +92,11 @@ class StorageService:
         Returns:
             File extension (e.g., ".blend")
         """
-        return Path(filename).suffix.lower()
+        if not filename:
+            return ""
+        # Normalize Windows-style backslashes before parsing
+        normalized = filename.replace("\\", "/")
+        return Path(normalized).suffix.lower()
 
     def generate_file_path(
         self, user_id: UUID, project_id: UUID, original_filename: str
@@ -78,32 +105,28 @@ class StorageService:
         Generate unique file path for storage.
 
         Directory structure: uploads/{user_id}/{project_id}/filename.ext
-
-        Args:
-            user_id: UUID of the user
-            project_id: UUID of the project
-            original_filename: Original filename
-
-        Returns:
-            Path object for the file
         """
-        # Get file extension
-        file_ext = self.get_file_extension(original_filename)
+        normalized = (original_filename or "model").replace("\\", "/")
+        base_name = Path(normalized).name
+        file_ext = Path(base_name).suffix.lower()
+        safe_stem = sanitize_download_filename(Path(base_name).stem, fallback="model")
 
         # Create directory structure
         user_dir = self.base_upload_dir / str(user_id)
         project_dir = user_dir / str(project_id)
         project_dir.mkdir(parents=True, exist_ok=True)
 
-        # Generate filename: original_name + extension
-        # Keep original filename for better tracking
-        filename = f"{Path(original_filename).stem}{file_ext}"
+        filename = f"{safe_stem}{file_ext}"
         file_path = project_dir / filename
 
         return file_path
 
     async def save_upload_file(
-        self, upload_file: UploadFile, user_id: UUID, project_id: UUID
+        self,
+        upload_file: UploadFile,
+        user_id: UUID,
+        project_id: UUID,
+        remaining_quota_bytes: Optional[int] = None,
     ) -> Tuple[str, int]:
         """
         Save uploaded file to disk.
@@ -112,19 +135,29 @@ class StorageService:
             upload_file: FastAPI UploadFile object
             user_id: UUID of the user
             project_id: UUID of the project
+            remaining_quota_bytes: Optional remaining storage quota in bytes
 
         Returns:
             Tuple of (file_path, file_size)
 
         Raises:
-            HTTPException: If file validation fails
+            HTTPException: If file validation fails or quota is exceeded
         """
+        if not upload_file.filename:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Filename is required",
+            )
+
         # Validate file type
+        allowed = _get_allowed_extensions()
         if not self.validate_file_type(upload_file.filename):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"File type not allowed. Allowed types: {', '.join(ALLOWED_EXTENSIONS)}",
+                detail=f"File type not allowed. Allowed types: {', '.join(sorted(allowed))}",
             )
+
+        max_size = _get_max_file_size()
 
         # Generate file path
         file_path = self.generate_file_path(user_id, project_id, upload_file.filename)
@@ -137,13 +170,20 @@ class StorageService:
                     file_size += len(chunk)
 
                     # Check file size during upload
-                    if file_size > MAX_FILE_SIZE:
-                        # Delete partially uploaded file
+                    if file_size > max_size:
                         f.close()
                         file_path.unlink(missing_ok=True)
                         raise HTTPException(
-                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                            detail=f"File size exceeds maximum limit of {MAX_FILE_SIZE // (1024*1024)}MB",
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            detail=f"File size exceeds maximum limit of {max_size // (1024*1024)}MB",
+                        )
+
+                    if remaining_quota_bytes is not None and file_size > remaining_quota_bytes:
+                        f.close()
+                        file_path.unlink(missing_ok=True)
+                        raise HTTPException(
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            detail="Upload would exceed user storage quota",
                         )
 
                     f.write(chunk)
@@ -228,6 +268,18 @@ class StorageService:
         except Exception as e:
             logger.error(f"Error deleting project directory: {e}")
             return False
+
+    def delete_project_artifacts(self, project_id: UUID) -> None:
+        """Delete rendered datasets and trained models for a project."""
+        cfg = get_settings()
+        for base_dir in (cfg.DATASET_DIR, cfg.MODEL_DIR):
+            target = Path(base_dir) / str(project_id)
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                    logger.info(f"Project artifact directory deleted: {target}")
+            except Exception as e:
+                logger.error(f"Error deleting artifact directory {target}: {e}")
 
     def get_user_storage_used(self, user_id: UUID) -> int:
         """

@@ -22,7 +22,7 @@ class TrainingJob(Base):
         nullable=False,
         index=True
     )
-    status = Column(String(50), default="pending", index=True)
+    status = Column(String(50), default="PENDING", index=True)
     progress = Column(Integer, default=0)  # 0-100%
     stage = Column(String(100))  # rendering, training, converting, etc.
     config_json = Column(JSONB, nullable=False)
