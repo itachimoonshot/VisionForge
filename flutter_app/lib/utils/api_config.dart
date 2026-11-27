@@ -1,10 +1,14 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// API configuration for backend communication
+/// API configuration for backend communication.
 class ApiConfig {
-  // NetBird overlay IP of the dev backend — stable across Wi-Fi changes,
-  // unlike a LAN IP. Override per-device via the login screen's Backend URL.
-  static const String defaultBaseUrl = 'http://100.108.14.158:8002';
+  /// Default backend URL — override at compile time via
+  /// `--dart-define=API_BASE_URL=https://api.example.com`
+  /// or per-device via the Login / Settings screen.
+  static const String defaultBaseUrl = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: 'http://localhost:8002',
+  );
   static const String backendUrlPrefKey = 'backendUrlOverride';
 
   static String? _overrideBaseUrl;
@@ -17,12 +21,12 @@ class ApiConfig {
   static Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
     final stored = prefs.getString(backendUrlPrefKey);
-    _overrideBaseUrl = _normalizeBaseUrl(stored);
+    _overrideBaseUrl = normalizeBaseUrl(stored);
   }
 
   static Future<void> setBaseUrlOverride(String? url) async {
     final prefs = await SharedPreferences.getInstance();
-    final normalized = _normalizeBaseUrl(url);
+    final normalized = normalizeBaseUrl(url);
 
     if (normalized == null) {
       await prefs.remove(backendUrlPrefKey);
@@ -34,31 +38,37 @@ class ApiConfig {
     _overrideBaseUrl = normalized;
   }
 
-  static String? _normalizeBaseUrl(String? url) {
+  /// Reset in-memory override (useful in tests).
+  static void resetInMemory() {
+    _overrideBaseUrl = null;
+  }
+
+  static String? normalizeBaseUrl(String? url) {
     if (url == null) return null;
 
-    final trimmed = url.trim();
+    var trimmed = url.trim();
     if (trimmed.isEmpty) return null;
 
-    return trimmed.endsWith('/')
-        ? trimmed.substring(0, trimmed.length - 1)
-        : trimmed;
+    while (trimmed.endsWith('/')) {
+      trimmed = trimmed.substring(0, trimmed.length - 1);
+    }
+    return trimmed.isEmpty ? null : trimmed;
   }
 
   static const String apiPrefix = '/api/v1';
 
-  // Endpoints
+  // Auth endpoints
   static const String authRegister = '$apiPrefix/auth/register';
   static const String authLogin = '$apiPrefix/auth/login/json';
   static const String authRefresh = '$apiPrefix/auth/refresh';
+  static const String authMe = '$apiPrefix/auth/me';
+  static const String authChangePassword = '$apiPrefix/auth/change-password';
 
+  // Resource endpoints
   static const String projects = '$apiPrefix/projects';
   static const String projectsUpload = '$apiPrefix/projects/upload';
-
   static const String jobs = '$apiPrefix/jobs';
-
   static const String models = '$apiPrefix/models';
-
   static const String health = '/health';
 
   // Timeouts

@@ -1,4 +1,4 @@
-/// Authentication token model
+/// Authentication token model.
 class AuthToken {
   final String accessToken;
   final String refreshToken;
@@ -7,14 +7,14 @@ class AuthToken {
   AuthToken({
     required this.accessToken,
     required this.refreshToken,
-    this.tokenType = 'bearer',
+    this.tokenType = 'Bearer',
   });
 
   factory AuthToken.fromJson(Map<String, dynamic> json) {
     return AuthToken(
       accessToken: json['access_token'] as String,
       refreshToken: json['refresh_token'] as String,
-      tokenType: json['token_type'] as String? ?? 'bearer',
+      tokenType: json['token_type'] as String? ?? 'Bearer',
     );
   }
 
@@ -26,5 +26,7 @@ class AuthToken {
     };
   }
 
-  String get authorizationHeader => '$tokenType $accessToken';
+  /// Always emits standard `Bearer <token>` header regardless of lowercase
+  /// `token_type` returned by OAuth2 endpoints.
+  String get authorizationHeader => 'Bearer $accessToken';
 }

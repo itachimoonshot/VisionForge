@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
-import '../services/yolo_service.dart';
-import 'dart:math' as math;
 
-/// Widget that renders detection bounding boxes on top of camera preview
+import '../services/yolo_service.dart';
+
+/// Widget that renders normalized `[0, 1]` YOLO detection bounding boxes
+/// accurately scaled over the camera preview.
 class DetectionOverlay extends StatelessWidget {
   final List<DetectionResult> detections;
   final Size previewSize;
@@ -31,7 +32,7 @@ class DetectionOverlay extends StatelessWidget {
   }
 }
 
-/// Custom painter for drawing detection boxes
+/// Custom painter for drawing normalized detection boxes on any canvas size.
 class DetectionPainter extends CustomPainter {
   final List<DetectionResult> detections;
   final Size previewSize;
@@ -47,85 +48,79 @@ class DetectionPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
     for (final detection in detections) {
       _drawDetection(canvas, size, detection);
     }
   }
 
   void _drawDetection(Canvas canvas, Size size, DetectionResult detection) {
-    // Convert normalized coordinates to screen coordinates
     final coords = detection.toAbsolute(
-      size.width.toInt(),
-      size.height.toInt(),
+      size.width.round(),
+      size.height.round(),
     );
 
     final left = coords['left']!;
     final top = coords['top']!;
     final right = coords['right']!;
     final bottom = coords['bottom']!;
+    final color = detection.color;
 
-    // Get color for this class
-    final color = _getColorForClass(detection.classId);
-
-    // Draw bounding box
     final boxPaint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.0;
+      ..strokeWidth = 2.5;
 
     final rect = Rect.fromLTRB(left, top, right, bottom);
     canvas.drawRect(rect, boxPaint);
 
-    // Draw label background
     if (showLabels || showConfidence) {
       final label = _buildLabel(detection);
-      final textSpan = TextSpan(
-        text: label,
-        style: const TextStyle(
-          color: Colors.white,
-          fontSize: 14,
-          fontWeight: FontWeight.bold,
-        ),
-      );
-
       final textPainter = TextPainter(
-        text: textSpan,
+        text: TextSpan(
+          text: label,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 13,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
         textDirection: TextDirection.ltr,
+      )..layout();
+
+      const padding = 4.0;
+      final labelW = textPainter.width + padding * 2;
+      final labelH = textPainter.height + padding * 2;
+
+      // Place label above box unless that overflows the top edge.
+      final labelTop = (top - labelH >= 0) ? top - labelH : top;
+      final labelLeft =
+          left.clamp(0.0, (size.width - labelW).clamp(0.0, size.width));
+
+      final labelRect = Rect.fromLTWH(labelLeft, labelTop, labelW, labelH);
+      canvas.drawRect(
+        labelRect,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.fill,
       );
-      textPainter.layout();
 
-      // Draw label background
-      final labelPadding = 4.0;
-      final labelRect = Rect.fromLTWH(
-        left,
-        top - textPainter.height - labelPadding * 2,
-        textPainter.width + labelPadding * 2,
-        textPainter.height + labelPadding * 2,
-      );
-
-      final labelPaint = Paint()
-        ..color = color
-        ..style = PaintingStyle.fill;
-
-      canvas.drawRect(labelRect, labelPaint);
-
-      // Draw label text
       textPainter.paint(
         canvas,
-        Offset(left + labelPadding, top - textPainter.height - labelPadding),
+        Offset(labelLeft + padding, labelTop + padding),
       );
     }
 
-    // Draw corner markers for better visibility
     _drawCornerMarkers(canvas, rect, color);
   }
 
   void _drawCornerMarkers(Canvas canvas, Rect rect, Color color) {
-    final markerLength = 15.0;
+    final markerLength =
+        (rect.shortestSide * 0.25).clamp(6.0, 16.0);
     final markerPaint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 4.0
+      ..strokeWidth = 3.5
       ..strokeCap = StrokeCap.round;
 
     // Top-left
@@ -179,32 +174,23 @@ class DetectionPainter extends CustomPainter {
 
   String _buildLabel(DetectionResult detection) {
     final parts = <String>[];
-
-    if (showLabels) {
-      parts.add(detection.className);
-    }
-
+    if (showLabels) parts.add(detection.className);
     if (showConfidence) {
       parts.add('${(detection.confidence * 100).toStringAsFixed(0)}%');
     }
-
     return parts.join(' ');
-  }
-
-  Color _getColorForClass(int classId) {
-    // Generate consistent color for each class
-    final hue = (classId * 137.5) % 360; // Golden angle for good distribution
-    return HSVColor.fromAHSV(1.0, hue, 0.8, 0.9).toColor();
   }
 
   @override
   bool shouldRepaint(DetectionPainter oldDelegate) {
     return detections != oldDelegate.detections ||
-        previewSize != oldDelegate.previewSize;
+        previewSize != oldDelegate.previewSize ||
+        showLabels != oldDelegate.showLabels ||
+        showConfidence != oldDelegate.showConfidence;
   }
 }
 
-/// Detection statistics widget
+/// Detection statistics badge widget.
 class DetectionStats extends StatelessWidget {
   final List<DetectionResult> detections;
   final double fps;
@@ -222,22 +208,17 @@ class DetectionStats extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.7),
+        color: Colors.black.withValues(alpha: 0.7),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          // FPS counter
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                Icons.speed,
-                color: _getFpsColor(),
-                size: 16,
-              ),
+              Icon(Icons.speed, color: _getFpsColor(), size: 16),
               const SizedBox(width: 6),
               Text(
                 'FPS: ${fps.toStringAsFixed(1)}',
@@ -249,17 +230,11 @@ class DetectionStats extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 8),
-
-          // Detection count
+          const SizedBox(height: 6),
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(
-                Icons.analytics_outlined,
-                color: Colors.white,
-                size: 16,
-              ),
+              const Icon(Icons.analytics_outlined, color: Colors.white, size: 16),
               const SizedBox(width: 6),
               Text(
                 'Detections: ${detections.length}',
@@ -271,26 +246,17 @@ class DetectionStats extends StatelessWidget {
               ),
             ],
           ),
-
-          // Error message
           if (error != null) ...[
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Icon(
-                  Icons.error_outline,
-                  color: Colors.red,
-                  size: 16,
-                ),
+                const Icon(Icons.error_outline, color: Colors.red, size: 16),
                 const SizedBox(width: 6),
                 Flexible(
                   child: Text(
                     error!,
-                    style: const TextStyle(
-                      color: Colors.red,
-                      fontSize: 12,
-                    ),
+                    style: const TextStyle(color: Colors.red, fontSize: 12),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -298,62 +264,14 @@ class DetectionStats extends StatelessWidget {
               ],
             ),
           ],
-
-          // Class breakdown
-          if (detections.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            const Divider(color: Colors.white24, height: 1),
-            const SizedBox(height: 8),
-            ..._buildClassBreakdown(),
-          ],
         ],
       ),
     );
-  }
-
-  List<Widget> _buildClassBreakdown() {
-    final Map<String, int> classCounts = {};
-    for (final detection in detections) {
-      classCounts[detection.className] =
-          (classCounts[detection.className] ?? 0) + 1;
-    }
-
-    return classCounts.entries
-        .map((entry) => Padding(
-              padding: const EdgeInsets.symmetric(vertical: 2),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: _getColorForClass(entry.key),
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    '${entry.key}: ${entry.value}',
-                    style: const TextStyle(
-                      color: Colors.white70,
-                      fontSize: 12,
-                    ),
-                  ),
-                ],
-              ),
-            ))
-        .toList();
   }
 
   Color _getFpsColor() {
     if (fps >= 20) return Colors.green;
     if (fps >= 10) return Colors.orange;
     return Colors.red;
-  }
-
-  Color _getColorForClass(String className) {
-    final hue = (className.hashCode % 360).toDouble();
-    return HSVColor.fromAHSV(1.0, hue, 0.8, 0.9).toColor();
   }
 }

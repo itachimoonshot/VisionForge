@@ -1,5 +1,5 @@
-import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../models/project.dart';
@@ -8,8 +8,8 @@ import '../services/api_service.dart';
 import '../theme/app_theme.dart';
 import 'project_detail_screen.dart';
 
-/// New Project wizard: pick any supported design file (incl. STEP),
-/// upload it (creates the project), configure render, and start.
+/// New Project wizard: pick any supported design file (STEP/STP/BLEND/OBJ/STL/FBX),
+/// upload it (creates the project), configure render settings, and start rendering.
 class NewProjectScreen extends StatefulWidget {
   const NewProjectScreen({super.key});
 
@@ -21,6 +21,7 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
   static const _supported = ['step', 'stp', 'blend', 'obj', 'stl', 'fbx'];
 
   final _nameController = TextEditingController();
+  final _descController = TextEditingController();
   String? _filePath;
   String? _fileName;
 
@@ -35,6 +36,7 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
   @override
   void dispose() {
     _nameController.dispose();
+    _descController.dispose();
     super.dispose();
   }
 
@@ -44,20 +46,21 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
     final result = await FilePicker.platform.pickFiles(type: FileType.any);
     if (result == null || result.files.single.path == null) return;
     final f = result.files.single;
-    final ext = f.name.contains('.')
-        ? f.name.split('.').last.toLowerCase()
-        : '';
+    final ext =
+        f.name.contains('.') ? f.name.split('.').last.toLowerCase() : '';
     if (!_supported.contains(ext)) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-                'Unsupported file ".$ext". Choose a STEP/STP/BLEND/OBJ/STL/FBX file.'),
+              'Unsupported file ".$ext". Choose a STEP, STP, BLEND, OBJ, STL, or FBX file.',
+            ),
           ),
         );
       }
       return;
     }
+    if (!mounted) return;
     setState(() {
       _filePath = f.path;
       _fileName = f.name;
@@ -84,6 +87,7 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
 
   Future<void> _createAndRender() async {
     final name = _nameController.text.trim();
+    final description = _descController.text.trim();
     if (name.isEmpty || _filePath == null) return;
     final token = Provider.of<AuthProvider>(context, listen: false).accessToken;
     if (token == null) return;
@@ -99,6 +103,7 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
       final project = await api.uploadProjectFile(
         token: token,
         name: name,
+        description: description.isEmpty ? null : description,
         filePath: _filePath!,
         onProgress: (sent, total) {
           if (mounted && total > 0) {
@@ -106,10 +111,13 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
           }
         },
       );
-      final projectId = project['id'] as String;
+      final projectId = project['id'].toString();
 
-      setState(() => _stage = 'Starting render…');
+      if (mounted) {
+        setState(() => _stage = 'Starting render…');
+      }
       await api.createJob(
+        token: token,
         projectId: projectId,
         jobType: 'render',
         config: {
@@ -151,7 +159,6 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
         child: ListView(
           padding: const EdgeInsets.all(AppTheme.s4),
           children: [
-            // File picker card
             Card(
               child: InkWell(
                 onTap: _pickFile,
@@ -186,33 +193,53 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
                         ),
                       ),
                       if (_filePath != null)
-                        TextButton(onPressed: _pickFile, child: const Text('Change')),
+                        TextButton(
+                          onPressed: _pickFile,
+                          child: const Text('Change'),
+                        ),
                     ],
                   ),
                 ),
               ),
             ),
             const SizedBox(height: AppTheme.s4),
-
             TextField(
               controller: _nameController,
               decoration: const InputDecoration(labelText: 'Project name'),
               onChanged: (_) => setState(() {}),
             ),
+            const SizedBox(height: AppTheme.s3),
+            TextField(
+              controller: _descController,
+              decoration: const InputDecoration(
+                labelText: 'Description (optional)',
+              ),
+              maxLines: 2,
+            ),
             const SizedBox(height: AppTheme.s5),
-
-            Text('Render settings',
-                style: Theme.of(context).textTheme.titleSmall),
+            Text(
+              'Render settings',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
             const SizedBox(height: AppTheme.s2),
-
-            _stepperRow('Images', _numRenders, 10, 200, 10,
-                (v) => setState(() => _numRenders = v)),
+            _stepperRow(
+              'Images',
+              _numRenders,
+              10,
+              200,
+              10,
+              (v) => setState(() => _numRenders = v),
+            ),
             _resolutionRow(),
-            _stepperRow('EEVEE samples', _samples, 8, 96, 8,
-                (v) => setState(() => _samples = v)),
-
+            _stepperRow(
+              'EEVEE samples',
+              _samples,
+              8,
+              96,
+              8,
+              (v) => setState(() => _samples = v),
+            ),
             const SizedBox(height: AppTheme.s6),
-
             if (_busy) ...[
               LinearProgressIndicator(
                 value: _stage.startsWith('Uploading') ? _uploadProgress : null,
@@ -221,7 +248,6 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
               Text(_stage, textAlign: TextAlign.center),
               const SizedBox(height: AppTheme.s4),
             ],
-
             FilledButton.icon(
               onPressed: canSubmit ? _createAndRender : null,
               icon: const Icon(Icons.play_arrow),
@@ -233,8 +259,14 @@ class _NewProjectScreenState extends State<NewProjectScreen> {
     );
   }
 
-  Widget _stepperRow(String label, int value, int min, int max, int step,
-      ValueChanged<int> onChanged) {
+  Widget _stepperRow(
+    String label,
+    int value,
+    int min,
+    int max,
+    int step,
+    ValueChanged<int> onChanged,
+  ) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: AppTheme.s1),
       child: Row(

@@ -1,6 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'dart:async';
+
 import '../providers/auth_provider.dart';
 import '../services/api_service.dart';
 import '../services/job_stream_service.dart';
@@ -21,7 +23,8 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
   bool _isLoading = true;
   String? _error;
   Timer? _fallbackPollTimer;
-  final Map<String, StreamSubscription<JobProgressEvent>> _sseSubscriptions = {};
+  final Map<String, StreamSubscription<JobProgressEvent>> _sseSubscriptions =
+      {};
   final Set<String> _sseFailedJobs = {};
 
   @override
@@ -58,7 +61,7 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
       final token = authProvider.accessToken;
 
       if (token == null) {
-        throw Exception('Not authenticated');
+        throw const ApiException('Not authenticated', statusCode: 401);
       }
 
       final jobs = await _apiService.getTrainingJobs(token);
@@ -96,7 +99,8 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
     }
 
     for (final jobId in activeJobIds) {
-      if (_sseSubscriptions.containsKey(jobId) || _sseFailedJobs.contains(jobId)) {
+      if (_sseSubscriptions.containsKey(jobId) ||
+          _sseFailedJobs.contains(jobId)) {
         continue;
       }
       _startSseStream(jobId, token);
@@ -106,18 +110,17 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
   }
 
   void _startSseStream(String jobId, String token) {
-    final subscription = _jobStreamService
-        .streamJobProgress(jobId, token)
-        .listen(
-          (event) => _handleProgressEvent(event),
-          onError: (_) => _handleSseDisconnect(jobId, token),
-          onDone: () {
-            _sseSubscriptions.remove(jobId);
-            if (_sseFailedJobs.contains(jobId)) return;
-            _loadJobs(silent: true);
-          },
-          cancelOnError: true,
-        );
+    final subscription =
+        _jobStreamService.streamJobProgress(jobId, token).listen(
+              _handleProgressEvent,
+              onError: (_) => _handleSseDisconnect(jobId),
+              onDone: () {
+                _sseSubscriptions.remove(jobId);
+                if (_sseFailedJobs.contains(jobId)) return;
+                _loadJobs(silent: true);
+              },
+              cancelOnError: true,
+            );
 
     _sseSubscriptions[jobId] = subscription;
   }
@@ -151,7 +154,7 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
     }
   }
 
-  void _handleSseDisconnect(String jobId, String token) {
+  void _handleSseDisconnect(String jobId) {
     _sseSubscriptions.remove(jobId)?.cancel();
     _sseFailedJobs.add(jobId);
     _updateFallbackPolling();
@@ -194,6 +197,23 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
     _fallbackPollTimer = null;
   }
 
+  Future<void> _cancelJob(String jobId) async {
+    final token = Provider.of<AuthProvider>(context, listen: false).accessToken;
+    try {
+      await _apiService.cancelJob(token, jobId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Job cancelled')),
+      );
+      await _loadJobs(silent: true);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to cancel job: $e')),
+      );
+    }
+  }
+
   String _jobStatus(Map<String, dynamic> job) =>
       job['status']?.toString() ?? 'UNKNOWN';
 
@@ -202,8 +222,9 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
 
   String _jobModelType(Map<String, dynamic> job) {
     final config = job['config_json'];
-    if (config is Map && config['model_type'] != null) {
-      return config['model_type'].toString();
+    if (config is Map) {
+      final model = config['model'] ?? config['model_type'];
+      if (model != null) return model.toString();
     }
     return _jobStage(job);
   }
@@ -213,17 +234,6 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
     if (progress is num) {
       return (progress / 100).clamp(0.0, 1.0);
     }
-
-    final config = job['config_json'];
-    final metrics = job['metrics_json'];
-    final epochs = config is Map ? (config['epochs'] as num?)?.toInt() : null;
-    final currentEpoch = metrics is Map
-        ? (metrics['current_epoch'] as num?)?.toInt()
-        : (job['current_epoch'] as num?)?.toInt();
-
-    if (epochs != null && epochs > 0 && currentEpoch != null) {
-      return (currentEpoch / epochs).clamp(0.0, 1.0);
-    }
     return 0.0;
   }
 
@@ -232,37 +242,41 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
     if (progress is num) {
       return '${progress.toInt()}%';
     }
-
-    final config = job['config_json'];
-    final metrics = job['metrics_json'];
-    final epochs = config is Map ? (config['epochs'] as num?)?.toInt() : null;
-    final currentEpoch = metrics is Map
-        ? (metrics['current_epoch'] as num?)?.toInt()
-        : (job['current_epoch'] as num?)?.toInt();
-
-    if (epochs != null && epochs > 0) {
-      return '${currentEpoch ?? 0}/$epochs epochs';
-    }
     return null;
   }
 
   double? _jobAccuracy(Map<String, dynamic> job) {
-    final metrics = job['metrics_json'];
-    if (metrics is Map) {
-      final accuracy = metrics['accuracy'] ?? metrics['map50'];
-      if (accuracy is num) return accuracy.toDouble();
+    final metricsJson = job['metrics_json'];
+    if (metricsJson is Map) {
+      final nested = metricsJson['metrics'];
+      if (nested is Map) {
+        final m = nested['mAP50'] ?? nested['map50'];
+        if (m is num) return m.toDouble();
+      }
+      final top =
+          metricsJson['mAP50'] ?? metricsJson['map50'] ?? metricsJson['accuracy'];
+      if (top is num) return top.toDouble();
     }
-    final accuracy = job['accuracy'];
-    if (accuracy is num) return accuracy.toDouble();
+    return null;
+  }
+
+  String? _jobError(Map<String, dynamic> job) {
+    final err = job['error_message']?.toString();
+    if (err != null && err.isNotEmpty) return err;
+    final metricsJson = job['metrics_json'];
+    if (metricsJson is Map && metricsJson['error'] != null) {
+      return metricsJson['error'].toString();
+    }
     return null;
   }
 
   bool _isActiveJob(Map<String, dynamic> job) =>
       JobProgressEvent.isActiveStatus(_jobStatus(job));
 
-  bool _isCompletedJob(Map<String, dynamic> job) {
+  bool _isCompletedTrainJob(Map<String, dynamic> job) {
     final status = _jobStatus(job).toUpperCase();
-    return status == 'SUCCESS' || status == 'COMPLETED';
+    return (status == 'SUCCESS' || status == 'COMPLETED') &&
+        _jobStage(job).toLowerCase() == 'train';
   }
 
   Color _getStatusColor(String status) {
@@ -271,6 +285,7 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
       case 'COMPLETED':
         return Colors.green;
       case 'RUNNING':
+      case 'STARTED':
       case 'TRAINING':
         return Colors.blue;
       case 'FAILED':
@@ -292,6 +307,7 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
       case 'COMPLETED':
         return Icons.check_circle;
       case 'RUNNING':
+      case 'STARTED':
       case 'TRAINING':
         return Icons.play_circle;
       case 'FAILED':
@@ -309,9 +325,10 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Training Jobs'),
+        title: const Text('All Jobs'),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh),
@@ -324,18 +341,21 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
           ? const Center(child: CircularProgressIndicator())
           : _error != null && _jobs.isEmpty
               ? Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      const Icon(Icons.error_outline, size: 64, color: Colors.red),
-                      const SizedBox(height: 16),
-                      Text('Error: $_error'),
-                      const SizedBox(height: 16),
-                      ElevatedButton(
-                        onPressed: _loadJobs,
-                        child: const Text('Retry'),
-                      ),
-                    ],
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.error_outline, size: 64, color: scheme.error),
+                        const SizedBox(height: 16),
+                        Text('Error: $_error', textAlign: TextAlign.center),
+                        const SizedBox(height: 16),
+                        FilledButton(
+                          onPressed: _loadJobs,
+                          child: const Text('Retry'),
+                        ),
+                      ],
+                    ),
                   ),
                 )
               : _jobs.isEmpty
@@ -343,13 +363,17 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          const Icon(Icons.cloud_queue, size: 64, color: Colors.grey),
+                          Icon(
+                            Icons.cloud_queue,
+                            size: 64,
+                            color: scheme.outline,
+                          ),
                           const SizedBox(height: 16),
-                          const Text('No training jobs yet'),
+                          const Text('No jobs yet'),
                           const SizedBox(height: 8),
-                          const Text(
-                            'Create a project and start training',
-                            style: TextStyle(color: Colors.grey),
+                          Text(
+                            'Create a project and start a render or training job.',
+                            style: Theme.of(context).textTheme.bodySmall,
                           ),
                         ],
                       ),
@@ -360,12 +384,16 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
                         padding: const EdgeInsets.all(16),
                         itemCount: _jobs.length,
                         itemBuilder: (context, index) {
-                          final job = Map<String, dynamic>.from(_jobs[index] as Map);
+                          final job =
+                              Map<String, dynamic>.from(_jobs[index] as Map);
                           final jobId = job['id']?.toString() ?? '';
+                          final shortId =
+                              jobId.length > 8 ? jobId.substring(0, 8) : jobId;
                           final status = _jobStatus(job);
                           final modelType = _jobModelType(job);
                           final stage = _jobStage(job);
                           final accuracy = _jobAccuracy(job);
+                          final errorMsg = _jobError(job);
                           final createdAt = job['created_at']?.toString() ?? '';
                           final progress = _jobProgressValue(job);
                           final progressLabel = _jobProgressLabel(job);
@@ -384,49 +412,50 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
                                       color: Colors.white,
                                     ),
                                   ),
-                                  title: Text('Job #$jobId'),
+                                  title: Text(
+                                    '${stage.toUpperCase()} · $shortId',
+                                  ),
                                   subtitle: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
-                                      Text('Type: $modelType'),
                                       Text('Status: ${status.toUpperCase()}'),
-                                      if (stage.isNotEmpty && stage != modelType)
-                                        Text('Stage: $stage'),
+                                      if (modelType != stage)
+                                        Text('Model: $modelType'),
                                       if (isLive)
-                                        const Text(
-                                          'Live updates',
+                                        Text(
+                                          'Live SSE updates',
                                           style: TextStyle(
                                             fontSize: 12,
-                                            color: Colors.blue,
+                                            color: scheme.primary,
                                           ),
                                         ),
                                       if (accuracy != null)
                                         Text(
-                                          'Accuracy: ${(accuracy * 100).toStringAsFixed(1)}%',
+                                          'mAP@50: ${(accuracy * 100).toStringAsFixed(1)}%',
                                         ),
-                                      Text(
-                                        'Created: $createdAt',
-                                        style: const TextStyle(fontSize: 12),
-                                      ),
+                                      if (errorMsg != null)
+                                        Text(
+                                          errorMsg,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: scheme.error,
+                                          ),
+                                        ),
+                                      if (createdAt.length >= 10)
+                                        Text(
+                                          'Created: ${createdAt.substring(0, 10)}',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
                                     ],
                                   ),
                                   trailing: isActive
-                                      ? SizedBox(
-                                          width: 56,
-                                          child: Column(
-                                            mainAxisAlignment: MainAxisAlignment.center,
-                                            children: [
-                                              CircularProgressIndicator(value: progress),
-                                              if (progressLabel != null) ...[
-                                                const SizedBox(height: 4),
-                                                Text(
-                                                  progressLabel,
-                                                  style: const TextStyle(fontSize: 10),
-                                                  textAlign: TextAlign.center,
-                                                ),
-                                              ],
-                                            ],
-                                          ),
+                                      ? IconButton(
+                                          icon: const Icon(Icons.cancel_outlined),
+                                          tooltip: 'Cancel Job',
+                                          onPressed: () => _cancelJob(jobId),
                                         )
                                       : null,
                                 ),
@@ -438,33 +467,41 @@ class _TrainingJobsScreenState extends State<TrainingJobsScreen> {
                                     ),
                                     child: Column(
                                       children: [
-                                        LinearProgressIndicator(value: progress),
+                                        LinearProgressIndicator(
+                                          value: progress > 0 ? progress : null,
+                                        ),
                                         if (progressLabel != null) ...[
                                           const SizedBox(height: 4),
                                           Text(
                                             progressLabel,
-                                            style: const TextStyle(
-                                              fontSize: 12,
-                                              color: Colors.grey,
-                                            ),
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodySmall,
                                           ),
                                         ],
                                       ],
                                     ),
                                   ),
-                                if (_isCompletedJob(job))
+                                if (_isCompletedTrainJob(job))
                                   Padding(
-                                    padding: const EdgeInsets.all(16),
+                                    padding: const EdgeInsets.fromLTRB(
+                                      16,
+                                      0,
+                                      16,
+                                      12,
+                                    ),
                                     child: Row(
                                       mainAxisAlignment: MainAxisAlignment.end,
                                       children: [
-                                        ElevatedButton.icon(
+                                        FilledButton.tonalIcon(
                                           onPressed: () {
                                             Navigator.of(context).push(
                                               MaterialPageRoute(
-                                                builder: (_) => TrainingResultsScreen(
+                                                builder: (_) =>
+                                                    TrainingResultsScreen(
                                                   jobId: jobId,
-                                                  jobName: 'Job #$jobId - $modelType',
+                                                  jobName:
+                                                      '$modelType · $shortId',
                                                 ),
                                               ),
                                             );

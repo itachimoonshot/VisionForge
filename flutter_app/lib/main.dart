@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
 import 'providers/auth_provider.dart';
-import 'providers/detection_provider.dart';
-import 'screens/login_screen.dart';
 import 'screens/app_shell.dart';
+import 'screens/login_screen.dart';
 import 'theme/app_theme.dart';
 import 'utils/api_config.dart';
 
@@ -12,14 +12,19 @@ void main() {
 }
 
 class YoloVisionApp extends StatelessWidget {
-  const YoloVisionApp({super.key});
+  final AuthProvider? authProvider;
+
+  const YoloVisionApp({super.key, this.authProvider});
 
   @override
   Widget build(BuildContext context) {
+    final provider = authProvider;
     return MultiProvider(
       providers: [
-        ChangeNotifierProvider(create: (_) => AuthProvider()),
-        ChangeNotifierProvider(create: (_) => DetectionProvider()),
+        if (provider != null)
+          ChangeNotifierProvider<AuthProvider>.value(value: provider)
+        else
+          ChangeNotifierProvider<AuthProvider>(create: (_) => AuthProvider()),
       ],
       child: MaterialApp(
         title: 'VisionForge',
@@ -32,7 +37,8 @@ class YoloVisionApp extends StatelessWidget {
   }
 }
 
-/// Initializes the app and determines initial route based on auth state
+/// Initializes app config + auth state and reactively switches between
+/// [LoginScreen] and [AppShell] whenever [AuthProvider.isAuthenticated] changes.
 class AppInitializer extends StatefulWidget {
   const AppInitializer({super.key});
 
@@ -46,22 +52,18 @@ class _AppInitializerState extends State<AppInitializer> {
   @override
   void initState() {
     super.initState();
-    // Defer initialization until after first frame to avoid build-time errors
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _initializeApp();
     });
   }
 
   Future<void> _initializeApp() async {
+    final authProvider = Provider.of<AuthProvider>(context, listen: false);
     try {
-      print('🚀 App: Starting initialization');
       await ApiConfig.load();
-      // Initialize auth provider to check for existing token
-      final authProvider = Provider.of<AuthProvider>(context, listen: false);
       await authProvider.initialize();
-      print('✅ App: Initialization complete');
     } catch (e) {
-      print('❌ App: Initialization error: $e');
+      debugPrint('App initialization error: $e');
     } finally {
       if (mounted) {
         setState(() {
@@ -74,7 +76,8 @@ class _AppInitializerState extends State<AppInitializer> {
   @override
   Widget build(BuildContext context) {
     if (_isInitializing) {
-      return const Scaffold(
+      final scheme = Theme.of(context).colorScheme;
+      return Scaffold(
         body: Center(
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -82,32 +85,29 @@ class _AppInitializerState extends State<AppInitializer> {
               Icon(
                 Icons.visibility,
                 size: 80,
-                color: Colors.blue,
+                color: scheme.primary,
               ),
-              SizedBox(height: 24),
+              const SizedBox(height: 24),
               Text(
-                'YOLO Vision',
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                ),
+                'VisionForge',
+                style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
               ),
-              SizedBox(height: 16),
-              CircularProgressIndicator(),
+              const SizedBox(height: 16),
+              const CircularProgressIndicator(),
             ],
           ),
         ),
       );
     }
 
-    // Show home or login based on authentication state
     return Consumer<AuthProvider>(
       builder: (context, authProvider, _) {
         if (authProvider.isAuthenticated) {
           return const AppShell();
-        } else {
-          return const LoginScreen();
         }
+        return const LoginScreen();
       },
     );
   }

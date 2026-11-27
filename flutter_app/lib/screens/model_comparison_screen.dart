@@ -1,6 +1,40 @@
-import 'package:flutter/material.dart';
-import 'package:file_picker/file_picker.dart';
 import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+
+import '../services/yolo_service.dart';
+
+class _LocalModelEntry {
+  final String id;
+  final String label;
+  final String path;
+
+  const _LocalModelEntry({
+    required this.id,
+    required this.label,
+    required this.path,
+  });
+}
+
+class _ComparisonMetrics {
+  final List<DetectionResult> detections;
+  final double inferenceMs;
+
+  const _ComparisonMetrics({
+    required this.detections,
+    required this.inferenceMs,
+  });
+
+  double get fps => inferenceMs > 0 ? 1000.0 / inferenceMs : 0.0;
+
+  double get avgConfidence {
+    if (detections.isEmpty) return 0.0;
+    final sum = detections.fold<double>(0.0, (acc, d) => acc + d.confidence);
+    return sum / detections.length;
+  }
+}
 
 class ModelComparisonScreen extends StatefulWidget {
   const ModelComparisonScreen({super.key});
@@ -10,30 +44,155 @@ class ModelComparisonScreen extends StatefulWidget {
 }
 
 class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
-  String? _model1Path;
-  String? _model2Path;
-  String? _testImagePath;
-  bool _isComparing = false;
+  List<_LocalModelEntry> _downloadedModels = [];
+  bool _loadingModels = true;
 
-  Map<String, dynamic>? _model1Results;
-  Map<String, dynamic>? _model2Results;
+  String? _model1Path;
+  String? _model1Label;
+  String? _model2Path;
+  String? _model2Label;
+  String? _testImagePath;
+
+  bool _isComparing = false;
+  String? _error;
+  _ComparisonMetrics? _model1Results;
+  _ComparisonMetrics? _model2Results;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadLocalModels();
+  }
+
+  Future<void> _loadLocalModels() async {
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final modelsDir = Directory('${docs.path}/models');
+      final entries = <_LocalModelEntry>[];
+
+      if (await modelsDir.exists()) {
+        await for (final entity in modelsDir.list()) {
+          if (entity is Directory) {
+            final tflite = File('${entity.path}/model.tflite');
+            if (await tflite.exists()) {
+              final id = entity.path.split(Platform.pathSeparator).last;
+              final shortId = id.length > 8 ? id.substring(0, 8) : id;
+              entries.add(
+                _LocalModelEntry(
+                  id: id,
+                  label: 'Model $shortId',
+                  path: tflite.path,
+                ),
+              );
+            }
+          }
+        }
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _downloadedModels = entries;
+        if (_model1Path == null && entries.isNotEmpty) {
+          _model1Path = entries[0].path;
+          _model1Label = entries[0].label;
+        }
+        if (_model2Path == null && entries.length >= 2) {
+          _model2Path = entries[1].path;
+          _model2Label = entries[1].label;
+        }
+        _loadingModels = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loadingModels = false);
+    }
+  }
 
   Future<void> _selectModel(int modelNumber) async {
-    final result = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['tflite', 'onnx', 'mlmodel'],
-      dialogTitle: 'Select Model ${modelNumber}',
-    );
+    if (_downloadedModels.isNotEmpty) {
+      final chosen = await showModalBottomSheet<_LocalModelEntry?>(
+        context: context,
+        showDragHandle: true,
+        builder: (ctx) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                title: Text(
+                  'Select Model $modelNumber',
+                  style: Theme.of(ctx).textTheme.titleMedium,
+                ),
+              ),
+              ..._downloadedModels.map(
+                (entry) => ListTile(
+                  leading: const Icon(Icons.memory),
+                  title: Text(entry.label),
+                  subtitle: Text(entry.id),
+                  onTap: () => Navigator.pop(ctx, entry),
+                ),
+              ),
+              const Divider(),
+              ListTile(
+                leading: const Icon(Icons.folder_open),
+                title: const Text('Pick .tflite file from device…'),
+                onTap: () => Navigator.pop(
+                  ctx,
+                  const _LocalModelEntry(
+                    id: '__browse__',
+                    label: '',
+                    path: '',
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
 
-    if (result != null && result.files.single.path != null) {
-      setState(() {
-        if (modelNumber == 1) {
-          _model1Path = result.files.single.path;
-        } else {
-          _model2Path = result.files.single.path;
-        }
-      });
+      if (chosen == null) return;
+      if (chosen.id != '__browse__') {
+        if (!mounted) return;
+        setState(() {
+          if (modelNumber == 1) {
+            _model1Path = chosen.path;
+            _model1Label = chosen.label;
+          } else {
+            _model2Path = chosen.path;
+            _model2Label = chosen.label;
+          }
+        });
+        return;
+      }
     }
+
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.any,
+      dialogTitle: 'Select Model $modelNumber (.tflite)',
+    );
+    if (result == null || result.files.single.path == null) return;
+    final path = result.files.single.path!;
+    if (!path.toLowerCase().endsWith('.tflite')) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Please select a .tflite model file for on-device comparison.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      final fileName = path.split(Platform.pathSeparator).last;
+      if (modelNumber == 1) {
+        _model1Path = path;
+        _model1Label = fileName;
+      } else {
+        _model2Path = path;
+        _model2Label = fileName;
+      }
+    });
   }
 
   Future<void> _selectTestImage() async {
@@ -42,10 +201,32 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
       dialogTitle: 'Select Test Image',
     );
 
-    if (result != null && result.files.single.path != null) {
+    if (result != null && result.files.single.path != null && mounted) {
       setState(() {
         _testImagePath = result.files.single.path;
       });
+    }
+  }
+
+  Future<_ComparisonMetrics> _benchmarkModel(
+    String modelPath,
+    String imagePath,
+  ) async {
+    final yolo = YoloService();
+    try {
+      await yolo.loadModel(modelPath);
+      final sw = Stopwatch()..start();
+      final detections = await yolo.detectFromFile(
+        imagePath,
+        confidenceThreshold: 0.25,
+      );
+      sw.stop();
+      return _ComparisonMetrics(
+        detections: detections,
+        inferenceMs: sw.elapsedMicroseconds / 1000.0,
+      );
+    } finally {
+      yolo.dispose();
     }
   }
 
@@ -53,8 +234,7 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
     if (_model1Path == null || _model2Path == null || _testImagePath == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Please select both models and a test image'),
-          backgroundColor: Colors.orange,
+          content: Text('Select both TFLite models and a test image first.'),
         ),
       );
       return;
@@ -62,43 +242,33 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
 
     setState(() {
       _isComparing = true;
+      _error = null;
+      _model1Results = null;
+      _model2Results = null;
     });
 
-    // Simulate model comparison (replace with actual inference)
-    await Future.delayed(const Duration(seconds: 2));
+    try {
+      final res1 = await _benchmarkModel(_model1Path!, _testImagePath!);
+      final res2 = await _benchmarkModel(_model2Path!, _testImagePath!);
 
-    setState(() {
-      _model1Results = {
-        'detections': 5,
-        'inference_time': 0.045,
-        'fps': 22.2,
-        'avg_confidence': 0.87,
-        'objects': [
-          {'class': 'screw', 'confidence': 0.92},
-          {'class': 'bracket', 'confidence': 0.85},
-          {'class': 'hole', 'confidence': 0.81},
-        ],
-      };
-
-      _model2Results = {
-        'detections': 6,
-        'inference_time': 0.062,
-        'fps': 16.1,
-        'avg_confidence': 0.81,
-        'objects': [
-          {'class': 'screw', 'confidence': 0.88},
-          {'class': 'bracket', 'confidence': 0.79},
-          {'class': 'hole', 'confidence': 0.76},
-          {'class': 'screw', 'confidence': 0.85},
-        ],
-      };
-
-      _isComparing = false;
-    });
+      if (!mounted) return;
+      setState(() {
+        _model1Results = res1;
+        _model2Results = res2;
+        _isComparing = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Comparison failed: $e';
+        _isComparing = false;
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Model Comparison'),
@@ -108,52 +278,75 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Info Card
             Card(
-              color: Colors.blue.shade50,
+              color: scheme.primaryContainer,
               child: Padding(
                 padding: const EdgeInsets.all(16),
                 child: Row(
                   children: [
-                    Icon(Icons.compare_arrows, color: Colors.blue.shade700),
+                    Icon(Icons.compare_arrows, color: scheme.onPrimaryContainer),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Text(
-                        'Compare two models side-by-side on the same test image to see performance differences.',
-                        style: TextStyle(color: Colors.blue.shade900),
+                        'Run real on-device TFLite inference for two models on the same image to compare latency and detections.',
+                        style: TextStyle(color: scheme.onPrimaryContainer),
                       ),
                     ),
                   ],
                 ),
               ),
             ),
-            const SizedBox(height: 24),
+            if (!_loadingModels && _downloadedModels.length < 2) ...[
+              const SizedBox(height: 12),
+              Card(
+                color: scheme.tertiaryContainer,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.info_outline,
+                        color: scheme.onTertiaryContainer,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          'Download at least two TFLite models in the Models tab (or browse local .tflite files) to compare them side by side.',
+                          style: TextStyle(color: scheme.onTertiaryContainer),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 20),
 
-            // Model Selection
             Row(
               children: [
                 Expanded(
                   child: _buildModelCard(
                     'Model 1',
-                    _model1Path,
+                    _model1Label ??
+                        _model1Path?.split(Platform.pathSeparator).last,
                     () => _selectModel(1),
                     Colors.blue,
                   ),
                 ),
-                const SizedBox(width: 16),
+                const SizedBox(width: 12),
                 Expanded(
                   child: _buildModelCard(
                     'Model 2',
-                    _model2Path,
+                    _model2Label ??
+                        _model2Path?.split(Platform.pathSeparator).last,
                     () => _selectModel(2),
                     Colors.purple,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 20),
 
-            // Test Image Selection
             Card(
               child: ListTile(
                 leading: const Icon(Icons.image, color: Colors.green),
@@ -162,68 +355,76 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
                       ? _testImagePath!.split(Platform.pathSeparator).last
                       : 'No test image selected',
                 ),
-                subtitle: const Text('Click to select test image'),
-                trailing: ElevatedButton.icon(
+                subtitle: const Text('Pick an image to run inference on'),
+                trailing: FilledButton.tonalIcon(
                   onPressed: _selectTestImage,
                   icon: const Icon(Icons.folder_open, size: 18),
                   label: const Text('Browse'),
                 ),
               ),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 20),
 
-            // Run Comparison Button
+            if (_error != null) ...[
+              Card(
+                color: scheme.errorContainer,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    _error!,
+                    style: TextStyle(color: scheme.onErrorContainer),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
+
             SizedBox(
               width: double.infinity,
-              child: ElevatedButton.icon(
+              child: FilledButton.icon(
                 onPressed: _isComparing ? null : _runComparison,
                 icon: _isComparing
                     ? const SizedBox(
                         width: 20,
                         height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                        child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.play_arrow),
-                label: Text(_isComparing ? 'Running Comparison...' : 'Run Comparison'),
-                style: ElevatedButton.styleFrom(
-                  padding: const EdgeInsets.all(16),
+                label: Text(
+                  _isComparing ? 'Running Inference…' : 'Run Comparison',
                 ),
               ),
             ),
-            const SizedBox(height: 32),
+            const SizedBox(height: 28),
 
-            // Results
             if (_model1Results != null && _model2Results != null) ...[
               Text(
                 'Comparison Results',
                 style: Theme.of(context).textTheme.titleLarge,
               ),
               const SizedBox(height: 16),
-
-              // Performance Metrics
               Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Expanded(
                     child: _buildMetricsCard(
-                      'Model 1',
+                      _model1Label ?? 'Model 1',
                       _model1Results!,
                       Colors.blue,
                     ),
                   ),
-                  const SizedBox(width: 16),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: _buildMetricsCard(
-                      'Model 2',
+                      _model2Label ?? 'Model 2',
                       _model2Results!,
                       Colors.purple,
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 24),
-
-              // Winner Card
-              _buildWinnerCard(),
+              const SizedBox(height: 20),
+              _buildSummaryCard(),
             ],
           ],
         ),
@@ -231,42 +432,44 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
     );
   }
 
-  Widget _buildModelCard(String title, String? path, VoidCallback onTap, Color color) {
+  Widget _buildModelCard(
+    String title,
+    String? label,
+    VoidCallback onTap,
+    Color color,
+  ) {
     return Card(
-      elevation: path != null ? 4 : 1,
-      color: path != null ? color.withOpacity(0.1) : null,
+      color: label != null ? color.withValues(alpha: 0.1) : null,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           children: [
             Icon(
-              path != null ? Icons.check_circle : Icons.cloud_upload,
-              size: 48,
-              color: path != null ? color : Colors.grey,
+              label != null ? Icons.check_circle : Icons.memory,
+              size: 40,
+              color: label != null ? color : Colors.grey,
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             Text(
               title,
               style: TextStyle(
                 fontWeight: FontWeight.bold,
-                color: path != null ? color : null,
+                color: label != null ? color : null,
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             Text(
-              path != null ? path.split(Platform.pathSeparator).last : 'Not selected',
+              label ?? 'Not selected',
               style: const TextStyle(fontSize: 12),
               textAlign: TextAlign.center,
+              maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
             const SizedBox(height: 12),
-            ElevatedButton.icon(
+            FilledButton.tonalIcon(
               onPressed: onTap,
               icon: const Icon(Icons.folder_open, size: 16),
               label: const Text('Select'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: color,
-              ),
             ),
           ],
         ),
@@ -274,11 +477,15 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
     );
   }
 
-  Widget _buildMetricsCard(String title, Map<String, dynamic> results, Color color) {
+  Widget _buildMetricsCard(
+    String title,
+    _ComparisonMetrics results,
+    Color color,
+  ) {
     return Card(
-      color: color.withOpacity(0.1),
+      color: color.withValues(alpha: 0.08),
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -286,47 +493,56 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
               title,
               style: TextStyle(
                 fontWeight: FontWeight.bold,
-                fontSize: 16,
+                fontSize: 15,
                 color: color,
               ),
+              overflow: TextOverflow.ellipsis,
             ),
-            const Divider(height: 24),
-            _buildMetricRow('Detections', '${results['detections']}'),
-            _buildMetricRow('Inference Time', '${(results['inference_time'] * 1000).toInt()} ms'),
-            _buildMetricRow('FPS', '${results['fps'].toStringAsFixed(1)}'),
-            _buildMetricRow('Avg Confidence', '${(results['avg_confidence'] * 100).toInt()}%'),
-            const SizedBox(height: 12),
+            const Divider(height: 20),
+            _buildMetricRow('Detections', '${results.detections.length}'),
+            _buildMetricRow(
+              'Inference',
+              '${results.inferenceMs.toStringAsFixed(1)} ms',
+            ),
+            _buildMetricRow('FPS', results.fps.toStringAsFixed(1)),
+            _buildMetricRow(
+              'Avg Conf',
+              '${(results.avgConfidence * 100).toStringAsFixed(0)}%',
+            ),
+            const SizedBox(height: 10),
             const Text(
               'Detected Objects:',
               style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
             ),
-            const SizedBox(height: 8),
-            ...List.generate(
-              (results['objects'] as List).length,
-              (index) {
-                final obj = results['objects'][index];
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        obj['class'],
-                        style: const TextStyle(fontSize: 12),
+            const SizedBox(height: 6),
+            if (results.detections.isEmpty)
+              const Text('None', style: TextStyle(fontSize: 12))
+            else
+              ...results.detections.take(8).map(
+                    (det) => Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              det.className,
+                              style: const TextStyle(fontSize: 12),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text(
+                            '${(det.confidence * 100).toInt()}%',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: color,
+                            ),
+                          ),
+                        ],
                       ),
-                      Text(
-                        '${(obj['confidence'] * 100).toInt()}%',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                          color: color,
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
-                );
-              },
-            ),
           ],
         ),
       ),
@@ -335,69 +551,61 @@ class _ModelComparisonScreenState extends State<ModelComparisonScreen> {
 
   Widget _buildMetricRow(String label, String value) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.only(bottom: 6),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           Text(label, style: const TextStyle(fontSize: 12)),
           Text(
             value,
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
-            ),
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildWinnerCard() {
-    final model1Fps = _model1Results!['fps'] as double;
-    final model2Fps = _model2Results!['fps'] as double;
-    final model1Conf = _model1Results!['avg_confidence'] as double;
-    final model2Conf = _model2Results!['avg_confidence'] as double;
-
-    final model1Score = model1Fps * model1Conf;
-    final model2Score = model2Fps * model2Conf;
-
-    final winner = model1Score > model2Score ? 'Model 1' : 'Model 2';
-    final winnerColor = model1Score > model2Score ? Colors.blue : Colors.purple;
+  Widget _buildSummaryCard() {
+    final m1 = _model1Results!;
+    final m2 = _model2Results!;
+    final faster = m1.inferenceMs <= m2.inferenceMs
+        ? (_model1Label ?? 'Model 1')
+        : (_model2Label ?? 'Model 2');
+    final fasterColor =
+        m1.inferenceMs <= m2.inferenceMs ? Colors.blue : Colors.purple;
 
     return Card(
-      color: winnerColor.withOpacity(0.1),
+      color: fasterColor.withValues(alpha: 0.1),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Row(
           children: [
-            Icon(Icons.emoji_events, size: 48, color: winnerColor),
+            Icon(Icons.speed, size: 40, color: fasterColor),
             const SizedBox(width: 16),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Winner',
+                    'Faster on this device',
                     style: TextStyle(
                       fontSize: 12,
-                      color: winnerColor.withOpacity(0.7),
+                      color: fasterColor.withValues(alpha: 0.8),
                     ),
                   ),
                   Text(
-                    winner,
+                    faster,
                     style: TextStyle(
-                      fontSize: 24,
+                      fontSize: 20,
                       fontWeight: FontWeight.bold,
-                      color: winnerColor,
+                      color: fasterColor,
                     ),
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'Best combination of speed and accuracy',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: winnerColor.withOpacity(0.7),
-                    ),
+                    'Model 1: ${m1.inferenceMs.toStringAsFixed(1)} ms (${m1.detections.length} dets) · '
+                    'Model 2: ${m2.inferenceMs.toStringAsFixed(1)} ms (${m2.detections.length} dets)',
+                    style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ],
               ),

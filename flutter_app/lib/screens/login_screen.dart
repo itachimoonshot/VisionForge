@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../providers/auth_provider.dart';
 import '../utils/api_config.dart';
-import 'app_shell.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -23,31 +23,33 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _showBackendField = false;
 
   static const _kEmail = 'saved_email';
-  static const _kPassword = 'saved_password';
+  static const _kLegacyPassword = 'saved_password';
 
   @override
   void initState() {
     super.initState();
     _backendUrlController.text = ApiConfig.baseUrl;
-    _loadSavedCredentials();
+    _loadSavedEmail();
   }
 
-  Future<void> _loadSavedCredentials() async {
+  Future<void> _loadSavedEmail() async {
     final prefs = await SharedPreferences.getInstance();
+    // Scrub any legacy plaintext password saved by older builds.
+    if (prefs.containsKey(_kLegacyPassword)) {
+      await prefs.remove(_kLegacyPassword);
+    }
     final email = prefs.getString(_kEmail);
-    final password = prefs.getString(_kPassword);
-    if (mounted && (email != null || password != null)) {
+    if (mounted && email != null && email.isNotEmpty) {
       setState(() {
-        if (email != null) _emailController.text = email;
-        if (password != null) _passwordController.text = password;
+        _emailController.text = email;
       });
     }
   }
 
-  Future<void> _saveCredentials() async {
+  Future<void> _saveEmail() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kEmail, _emailController.text.trim());
-    await prefs.setString(_kPassword, _passwordController.text);
+    await prefs.remove(_kLegacyPassword);
   }
 
   @override
@@ -59,23 +61,32 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  Future<void> _saveBackendUrl() async {
+  Future<void> _saveBackendUrl({bool showFeedback = true}) async {
     await ApiConfig.setBaseUrlOverride(_backendUrlController.text);
     if (mounted) {
       _backendUrlController.text = ApiConfig.baseUrl;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Backend set to ${ApiConfig.baseUrl}')),
-      );
-      setState(() => _showBackendField = false);
+      if (showFeedback) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Backend set to ${ApiConfig.baseUrl}')),
+        );
+        setState(() => _showBackendField = false);
+      }
     }
   }
 
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
 
+    // Auto-apply any typed Backend URL even if the user didn't tap the checkmark.
+    final typedUrl = _backendUrlController.text.trim();
+    if (typedUrl.isNotEmpty && typedUrl != ApiConfig.baseUrl) {
+      await ApiConfig.setBaseUrlOverride(typedUrl);
+    }
+
+    if (!mounted) return;
     final authProvider = Provider.of<AuthProvider>(context, listen: false);
 
-    bool success;
+    final bool success;
     if (_isLoginMode) {
       success = await authProvider.login(
         email: _emailController.text.trim(),
@@ -92,17 +103,16 @@ class _LoginScreenState extends State<LoginScreen> {
     }
 
     if (success) {
-      await _saveCredentials();
-      if (mounted) {
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute(builder: (_) => const AppShell()),
-        );
-      }
+      await _saveEmail();
+      // Do NOT Navigator.pushReplacement here: AppInitializer's
+      // Consumer<AuthProvider> reactively switches to AppShell on login
+      // and back to LoginScreen on logout.
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       body: SafeArea(
         child: Center(
@@ -116,16 +126,17 @@ class _LoginScreenState extends State<LoginScreen> {
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // Logo/Title
-                      const Icon(
+                      Icon(
                         Icons.visibility,
                         size: 80,
-                        color: Colors.blue,
+                        color: scheme.primary,
                       ),
                       const SizedBox(height: 16),
                       Text(
-                        'YOLO Vision',
-                        style: Theme.of(context).textTheme.headlineMedium,
+                        'VisionForge',
+                        style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                              fontWeight: FontWeight.bold,
+                            ),
                         textAlign: TextAlign.center,
                       ),
                       const SizedBox(height: 8),
@@ -136,7 +147,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                       const SizedBox(height: 24),
 
-                      // Backend URL (collapsible) — for device/local testing
+                      // Backend URL (collapsible)
                       Align(
                         alignment: Alignment.centerRight,
                         child: TextButton.icon(
@@ -147,11 +158,12 @@ class _LoginScreenState extends State<LoginScreen> {
                             size: 18,
                           ),
                           label: Text(
-                            _showBackendField ? 'Hide backend' : 'Backend URL',
+                            _showBackendField ? 'Hide server' : 'Server URL',
                             style: const TextStyle(fontSize: 13),
                           ),
                           onPressed: () => setState(
-                              () => _showBackendField = !_showBackendField),
+                            () => _showBackendField = !_showBackendField,
+                          ),
                         ),
                       ),
                       if (_showBackendField) ...[
@@ -161,8 +173,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           autocorrect: false,
                           decoration: InputDecoration(
                             labelText: 'Backend URL',
-                            hintText: 'http://192.168.0.207:8002',
-                            border: const OutlineInputBorder(),
+                            hintText: ApiConfig.defaultBaseUrl,
                             prefixIcon: const Icon(Icons.dns),
                             suffixIcon: IconButton(
                               icon: const Icon(Icons.check),
@@ -179,13 +190,13 @@ class _LoginScreenState extends State<LoginScreen> {
                       TextFormField(
                         controller: _emailController,
                         keyboardType: TextInputType.emailAddress,
+                        autofillHints: const [AutofillHints.email],
                         decoration: const InputDecoration(
                           labelText: 'Email',
-                          border: OutlineInputBorder(),
                           prefixIcon: Icon(Icons.email),
                         ),
                         validator: (value) {
-                          if (value == null || value.isEmpty) {
+                          if (value == null || value.trim().isEmpty) {
                             return 'Please enter your email';
                           }
                           if (!value.contains('@')) {
@@ -200,9 +211,9 @@ class _LoginScreenState extends State<LoginScreen> {
                       if (!_isLoginMode) ...[
                         TextFormField(
                           controller: _fullNameController,
+                          autofillHints: const [AutofillHints.name],
                           decoration: const InputDecoration(
                             labelText: 'Full Name (Optional)',
-                            border: OutlineInputBorder(),
                             prefixIcon: Icon(Icons.person),
                           ),
                         ),
@@ -213,9 +224,9 @@ class _LoginScreenState extends State<LoginScreen> {
                       TextFormField(
                         controller: _passwordController,
                         obscureText: true,
+                        autofillHints: const [AutofillHints.password],
                         decoration: const InputDecoration(
                           labelText: 'Password',
-                          border: OutlineInputBorder(),
                           prefixIcon: Icon(Icons.lock),
                         ),
                         validator: (value) {
@@ -235,18 +246,17 @@ class _LoginScreenState extends State<LoginScreen> {
                         Container(
                           padding: const EdgeInsets.all(12),
                           decoration: BoxDecoration(
-                            color: Colors.red.shade50,
+                            color: scheme.errorContainer,
                             borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: Colors.red.shade200),
                           ),
                           child: Row(
                             children: [
-                              Icon(Icons.error, color: Colors.red.shade700),
+                              Icon(Icons.error, color: scheme.onErrorContainer),
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
                                   authProvider.error!,
-                                  style: TextStyle(color: Colors.red.shade700),
+                                  style: TextStyle(color: scheme.onErrorContainer),
                                 ),
                               ),
                             ],
@@ -256,11 +266,8 @@ class _LoginScreenState extends State<LoginScreen> {
                       ],
 
                       // Submit button
-                      ElevatedButton(
+                      FilledButton(
                         onPressed: authProvider.isLoading ? null : _submit,
-                        style: ElevatedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 16),
-                        ),
                         child: authProvider.isLoading
                             ? const SizedBox(
                                 height: 20,
@@ -281,7 +288,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         },
                         child: Text(
                           _isLoginMode
-                              ? 'Don\'t have an account? Sign Up'
+                              ? "Don't have an account? Sign Up"
                               : 'Already have an account? Sign In',
                         ),
                       ),

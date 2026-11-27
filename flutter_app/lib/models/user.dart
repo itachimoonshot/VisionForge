@@ -1,4 +1,4 @@
-/// User model
+/// User model matching backend `UserResponse`.
 class User {
   final String id;
   final String email;
@@ -18,12 +18,14 @@ class User {
 
   factory User.fromJson(Map<String, dynamic> json) {
     return User(
-      id: json['id'] as String,
-      email: json['email'] as String,
-      fullName: json['full_name'] as String?,
-      isActive: json['is_active'] as bool,
-      storageQuotaMb: json['storage_quota_mb'] as int,
-      createdAt: DateTime.parse(json['created_at'] as String),
+      id: json['id']?.toString() ?? '',
+      email: json['email']?.toString() ?? '',
+      fullName: json['full_name']?.toString(),
+      isActive: json['is_active'] as bool? ?? true,
+      storageQuotaMb: (json['storage_quota_mb'] as num?)?.toInt() ?? 0,
+      createdAt: json['created_at'] != null
+          ? DateTime.tryParse(json['created_at'].toString()) ?? DateTime.now()
+          : DateTime.now(),
     );
   }
 

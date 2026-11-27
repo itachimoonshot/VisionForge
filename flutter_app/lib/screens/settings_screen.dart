@@ -1,7 +1,11 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../providers/auth_provider.dart';
 import '../utils/api_config.dart';
 
@@ -13,10 +17,8 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  bool _autoDownloadModels = false;
   bool _highQualityCamera = true;
   double _confidenceThreshold = 0.5;
-  String _selectedFormat = 'tflite';
   final _backendUrlController = TextEditingController();
   bool _isTestingConnection = false;
 
@@ -34,11 +36,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
     setState(() {
-      _autoDownloadModels = prefs.getBool('autoDownloadModels') ?? false;
       _highQualityCamera = prefs.getBool('highQualityCamera') ?? true;
-      _confidenceThreshold = prefs.getDouble('confidenceThreshold') ?? 0.5;
-      _selectedFormat = prefs.getString('modelFormat') ?? 'tflite';
+      _confidenceThreshold =
+          (prefs.getDouble('confidenceThreshold') ?? 0.5).clamp(0.1, 0.95);
       _backendUrlController.text =
           prefs.getString(ApiConfig.backendUrlPrefKey) ?? '';
     });
@@ -46,17 +48,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _saveSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('autoDownloadModels', _autoDownloadModels);
     await prefs.setBool('highQualityCamera', _highQualityCamera);
     await prefs.setDouble('confidenceThreshold', _confidenceThreshold);
-    await prefs.setString('modelFormat', _selectedFormat);
     await ApiConfig.setBaseUrlOverride(_backendUrlController.text);
 
     if (mounted) {
+      setState(() {});
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Settings saved'),
-          backgroundColor: Colors.green,
         ),
       );
     }
@@ -65,13 +65,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _testBackendConnection() async {
     setState(() => _isTestingConnection = true);
 
+    await ApiConfig.setBaseUrlOverride(_backendUrlController.text);
     final testUrl = ApiConfig.baseUrl;
     final uri = Uri.parse('$testUrl${ApiConfig.health}');
 
     try {
-      final response = await http
-          .get(uri)
-          .timeout(ApiConfig.connectionTimeout);
+      final response =
+          await http.get(uri).timeout(ApiConfig.connectionTimeout);
 
       if (!mounted) return;
 
@@ -97,7 +97,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Connection failed: $e'),
-          backgroundColor: Colors.red,
+          backgroundColor: Theme.of(context).colorScheme.error,
         ),
       );
     } finally {
@@ -107,39 +107,205 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _clearCache() async {
-    final confirmed = await showDialog<bool>(
+  Future<void> _changePassword() async {
+    final formKey = GlobalKey<FormState>();
+    final currentCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+
+    final submitted = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Clear Cache'),
-        content: const Text('This will delete all downloaded models and cached data. Continue?'),
+      builder: (ctx) => AlertDialog(
+        title: const Text('Change Password'),
+        content: Form(
+          key: formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: currentCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Current Password',
+                ),
+                validator: (v) =>
+                    (v == null || v.isEmpty) ? 'Enter current password' : null,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: newCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'New Password',
+                ),
+                validator: (v) {
+                  if (v == null || v.length < 8) {
+                    return 'At least 8 characters';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: confirmCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Confirm New Password',
+                ),
+                validator: (v) =>
+                    v != newCtrl.text ? 'Passwords do not match' : null,
+              ),
+            ],
+          ),
+        ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
+            onPressed: () => Navigator.of(ctx).pop(false),
             child: const Text('Cancel'),
           ),
-          ElevatedButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Clear'),
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+          FilledButton(
+            onPressed: () {
+              if (formKey.currentState!.validate()) {
+                Navigator.of(ctx).pop(true);
+              }
+            },
+            child: const Text('Update'),
           ),
         ],
       ),
     );
 
-    if (confirmed == true) {
-      // TODO: Implement cache clearing
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Cache cleared')),
-        );
+    final currentPassword = currentCtrl.text;
+    final newPassword = newCtrl.text;
+    currentCtrl.dispose();
+    newCtrl.dispose();
+    confirmCtrl.dispose();
+
+    if (submitted != true || !mounted) return;
+
+    try {
+      final authProvider = Provider.of<AuthProvider>(context, listen: false);
+      await authProvider.changePassword(
+        currentPassword: currentPassword,
+        newPassword: newPassword,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Password updated successfully'),
+          backgroundColor: Colors.green,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Password change failed: $e'),
+          backgroundColor: Theme.of(context).colorScheme.error,
+        ),
+      );
+    }
+  }
+
+  Future<int> _deleteDirContents(Directory dir) async {
+    int freedBytes = 0;
+    if (!await dir.exists()) return 0;
+    await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      if (entity is File) {
+        try {
+          freedBytes += await entity.length();
+        } catch (_) {}
       }
     }
+    try {
+      await dir.delete(recursive: true);
+    } catch (_) {}
+    return freedBytes;
+  }
+
+  Future<void> _clearCache() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Clear Cache'),
+        content: const Text(
+          'This will delete all downloaded TFLite models and temporary cached files. Continue?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Clear'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    int freedBytes = 0;
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final modelsDir = Directory('${docs.path}/models');
+      freedBytes += await _deleteDirContents(modelsDir);
+
+      final tempDir = await getTemporaryDirectory();
+      if (await tempDir.exists()) {
+        await for (final entry in tempDir.list()) {
+          if (entry is File) {
+            try {
+              freedBytes += await entry.length();
+              await entry.delete();
+            } catch (_) {}
+          } else if (entry is Directory) {
+            freedBytes += await _deleteDirContents(entry);
+          }
+        }
+      }
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('active_model_id');
+      await prefs.remove('active_model_path');
+      await prefs.remove('active_model_name');
+
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to clear cache: $e')),
+      );
+      return;
+    }
+
+    if (!mounted) return;
+    final freedLabel = _formatBytes(freedBytes);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Cleared $freedLabel of cached data')),
+    );
+  }
+
+  String _formatBytes(int bytes) {
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    return '$bytes B';
   }
 
   @override
   Widget build(BuildContext context) {
     final authProvider = Provider.of<AuthProvider>(context);
+    final scheme = Theme.of(context).colorScheme;
 
     return Scaffold(
       appBar: AppBar(
@@ -166,28 +332,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     'Account',
                     style: Theme.of(context).textTheme.titleLarge,
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                   ListTile(
                     leading: const Icon(Icons.person),
-                    title: const Text('Email'),
+                    title: Text(authProvider.user?.fullName ?? 'Account'),
                     subtitle: Text(authProvider.userEmail ?? 'Not logged in'),
                   ),
                   ListTile(
                     leading: const Icon(Icons.vpn_key),
                     title: const Text('Change Password'),
                     trailing: const Icon(Icons.chevron_right),
-                    onTap: () {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Password change coming soon')),
-                      );
-                    },
+                    onTap: _changePassword,
                   ),
                   ListTile(
-                    leading: Icon(Icons.logout,
-                        color: Theme.of(context).colorScheme.error),
-                    title: Text('Log Out',
-                        style: TextStyle(
-                            color: Theme.of(context).colorScheme.error)),
+                    leading: Icon(Icons.logout, color: scheme.error),
+                    title: Text(
+                      'Log Out',
+                      style: TextStyle(color: scheme.error),
+                    ),
                     onTap: () async {
                       final confirm = await showDialog<bool>(
                         context: context,
@@ -196,11 +358,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           content: const Text('Sign out of this account?'),
                           actions: [
                             TextButton(
-                                onPressed: () => Navigator.pop(ctx, false),
-                                child: const Text('Cancel')),
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: const Text('Cancel'),
+                            ),
                             FilledButton(
-                                onPressed: () => Navigator.pop(ctx, true),
-                                child: const Text('Log Out')),
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: const Text('Log Out'),
+                            ),
                           ],
                         ),
                       );
@@ -226,72 +390,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     'Detection Settings',
                     style: Theme.of(context).textTheme.titleLarge,
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                   ListTile(
-                    title: const Text('Confidence Threshold'),
+                    title: const Text('Default Confidence Threshold'),
                     subtitle: Text('${(_confidenceThreshold * 100).toInt()}%'),
                   ),
                   Slider(
                     value: _confidenceThreshold,
                     min: 0.1,
-                    max: 1.0,
-                    divisions: 18,
+                    max: 0.95,
+                    divisions: 17,
                     label: '${(_confidenceThreshold * 100).toInt()}%',
-                    onChanged: (value) {
+                    onChanged: (value) async {
                       setState(() => _confidenceThreshold = value);
+                      final prefs = await SharedPreferences.getInstance();
+                      await prefs.setDouble('confidenceThreshold', value);
                     },
                   ),
                   const Divider(),
                   SwitchListTile(
                     title: const Text('High Quality Camera'),
-                    subtitle: const Text('Use 1080p resolution'),
+                    subtitle: const Text(
+                      'Use high resolution preview (disable for faster inference on older devices)',
+                    ),
                     value: _highQualityCamera,
-                    onChanged: (value) {
+                    onChanged: (value) async {
                       setState(() => _highQualityCamera = value);
-                    },
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-
-          // Model Settings
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Model Settings',
-                    style: Theme.of(context).textTheme.titleLarge,
-                  ),
-                  const SizedBox(height: 16),
-                  SwitchListTile(
-                    title: const Text('Auto-download Models'),
-                    subtitle: const Text('Automatically download new trained models'),
-                    value: _autoDownloadModels,
-                    onChanged: (value) {
-                      setState(() => _autoDownloadModels = value);
+                      final prefs = await SharedPreferences.getInstance();
+                      await prefs.setBool('highQualityCamera', value);
                     },
                   ),
                   const Divider(),
-                  ListTile(
-                    title: const Text('Preferred Format'),
-                    subtitle: Text(_selectedFormat.toUpperCase()),
-                    trailing: DropdownButton<String>(
-                      value: _selectedFormat,
-                      items: const [
-                        DropdownMenuItem(value: 'tflite', child: Text('TFLite')),
-                        DropdownMenuItem(value: 'onnx', child: Text('ONNX')),
-                        DropdownMenuItem(value: 'coreml', child: Text('CoreML')),
-                      ],
-                      onChanged: (value) {
-                        if (value != null) {
-                          setState(() => _selectedFormat = value);
-                        }
-                      },
+                  const ListTile(
+                    leading: Icon(Icons.memory),
+                    title: Text('On-Device Runtime'),
+                    subtitle: Text(
+                      'TensorFlow Lite (.tflite) is used for live mobile object detection.',
                     ),
                   ),
                 ],
@@ -324,7 +458,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       labelText: 'Backend URL',
                       hintText: ApiConfig.defaultBaseUrl,
                       prefixIcon: const Icon(Icons.cloud),
-                      border: const OutlineInputBorder(),
                     ),
                     keyboardType: TextInputType.url,
                     autocorrect: false,
@@ -337,12 +470,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: OutlinedButton.icon(
                           onPressed: _isTestingConnection
                               ? null
-                              : () async {
-                                  await ApiConfig.setBaseUrlOverride(
-                                    _backendUrlController.text,
-                                  );
-                                  await _testBackendConnection();
-                                },
+                              : _testBackendConnection,
                           icon: _isTestingConnection
                               ? const SizedBox(
                                   width: 16,
@@ -368,7 +496,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 16),
 
-          // App Info
+          // App Info & Storage
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -379,15 +507,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     'App Information',
                     style: Theme.of(context).textTheme.titleLarge,
                   ),
-                  const SizedBox(height: 16),
-                  ListTile(
-                    leading: const Icon(Icons.info),
-                    title: const Text('Version'),
-                    subtitle: const Text('1.0.0'),
+                  const SizedBox(height: 12),
+                  const ListTile(
+                    leading: Icon(Icons.info_outline),
+                    title: Text('VisionForge'),
+                    subtitle: Text('Version 1.0.0'),
                   ),
                   ListTile(
-                    leading: const Icon(Icons.delete),
-                    title: const Text('Clear Cache'),
+                    leading: const Icon(Icons.cleaning_services_outlined),
+                    title: const Text('Clear Cache & Downloaded Models'),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: _clearCache,
                   ),

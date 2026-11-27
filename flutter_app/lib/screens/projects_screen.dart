@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
+import '../models/project.dart';
 import '../providers/auth_provider.dart';
 import '../services/api_service.dart';
-import '../models/project.dart';
-import 'project_detail_screen.dart';
 import 'new_project_screen.dart';
+import 'project_detail_screen.dart';
+import 'training_jobs_screen.dart';
 
 class ProjectsScreen extends StatefulWidget {
   const ProjectsScreen({super.key});
@@ -25,27 +27,30 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
   }
 
   Future<void> _loadProjects() async {
-    setState(() {
-      _isLoading = true;
-      _error = null;
-    });
+    if (mounted) {
+      setState(() {
+        _isLoading = _projects.isEmpty;
+        _error = null;
+      });
+    }
 
     try {
       final authProvider = Provider.of<AuthProvider>(context, listen: false);
       final token = authProvider.accessToken;
-
       if (token == null) {
-        throw Exception('Not authenticated');
+        throw const ApiException('Not authenticated', statusCode: 401);
       }
 
-      final apiService = ApiService();
-      final projectsData = await apiService.getProjects(token);
-
+      final projectsData = await ApiService().getProjects(token);
+      if (!mounted) return;
       setState(() {
-        _projects = projectsData.map((json) => Project.fromJson(json)).toList();
+        _projects = projectsData
+            .map((json) => Project.fromJson(Map<String, dynamic>.from(json as Map)))
+            .toList();
         _isLoading = false;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _error = e.toString();
         _isLoading = false;
@@ -53,82 +58,138 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
     }
   }
 
-  Future<void> _createProject() async {
-    final nameController = TextEditingController();
-    final descController = TextEditingController();
+  Future<void> _openNewProjectWizard() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const NewProjectScreen()),
+    );
+    if (mounted) {
+      await _loadProjects();
+    }
+  }
 
-    final result = await showDialog<bool>(
+  Future<void> _editProject(Project project) async {
+    final nameController = TextEditingController(text: project.name);
+    final descController = TextEditingController(text: project.description ?? '');
+
+    final saved = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Create New Project'),
+      builder: (ctx) => AlertDialog(
+        title: const Text('Edit Project'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             TextField(
               controller: nameController,
-              decoration: const InputDecoration(
-                labelText: 'Project Name',
-                hintText: 'e.g., Mechanical Parts Detection',
-              ),
+              decoration: const InputDecoration(labelText: 'Project Name'),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
             TextField(
               controller: descController,
-              decoration: const InputDecoration(
-                labelText: 'Description',
-                hintText: 'Brief description of the project',
-              ),
+              decoration: const InputDecoration(labelText: 'Description'),
               maxLines: 3,
             ),
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
+            onPressed: () => Navigator.of(ctx).pop(false),
             child: const Text('Cancel'),
           ),
-          ElevatedButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Create'),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Save'),
           ),
         ],
       ),
     );
 
-    if (result == true && nameController.text.isNotEmpty) {
-      try {
-        final authProvider = Provider.of<AuthProvider>(context, listen: false);
-        final token = authProvider.accessToken!;
-        final apiService = ApiService();
+    final newName = nameController.text.trim();
+    final newDesc = descController.text.trim();
+    nameController.dispose();
+    descController.dispose();
 
-        await apiService.createProject(
-          token,
-          nameController.text,
-          descController.text.isEmpty ? null : descController.text,
-        );
+    if (saved != true || newName.isEmpty || !mounted) return;
 
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Project created successfully')),
-          );
-          _loadProjects();
-        }
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Error: $e')),
-          );
-        }
-      }
+    try {
+      final token = Provider.of<AuthProvider>(context, listen: false).accessToken;
+      await ApiService().updateProject(
+        token,
+        project.id,
+        name: newName,
+        description: newDesc,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Project updated')),
+      );
+      await _loadProjects();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to update project: $e')),
+      );
+    }
+  }
+
+  Future<void> _deleteProject(Project project) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete Project'),
+        content: Text(
+          'Delete "${project.name}" and its uploaded files, datasets, and models?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    try {
+      final token = Provider.of<AuthProvider>(context, listen: false).accessToken;
+      await ApiService().deleteProject(token, project.id);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Project deleted')),
+      );
+      await _loadProjects();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to delete project: $e')),
+      );
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         title: const Text('My Projects'),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.work_history_outlined),
+            tooltip: 'All Jobs',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const TrainingJobsScreen()),
+              );
+            },
+          ),
           IconButton(
             icon: const Icon(Icons.refresh),
             onPressed: _loadProjects,
@@ -138,79 +199,153 @@ class _ProjectsScreenState extends State<ProjectsScreen> {
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
-          : _error != null
+          : _error != null && _projects.isEmpty
               ? Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      const Icon(Icons.error_outline, size: 64, color: Colors.red),
-                      const SizedBox(height: 16),
-                      Text('Error: $_error'),
-                      const SizedBox(height: 16),
-                      ElevatedButton(
-                        onPressed: _loadProjects,
-                        child: const Text('Retry'),
-                      ),
-                    ],
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.error_outline, size: 64, color: scheme.error),
+                        const SizedBox(height: 16),
+                        Text('Error: $_error', textAlign: TextAlign.center),
+                        const SizedBox(height: 16),
+                        FilledButton(
+                          onPressed: _loadProjects,
+                          child: const Text('Retry'),
+                        ),
+                      ],
+                    ),
                   ),
                 )
               : _projects.isEmpty
                   ? Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Icon(Icons.folder_open, size: 64, color: Colors.grey),
-                          const SizedBox(height: 16),
-                          const Text('No projects yet'),
-                          const SizedBox(height: 16),
-                          ElevatedButton.icon(
-                            onPressed: _createProject,
-                            icon: const Icon(Icons.add),
-                            label: const Text('Create First Project'),
-                          ),
-                        ],
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.folder_open,
+                              size: 64,
+                              color: scheme.outline,
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              'No projects yet',
+                              style: Theme.of(context).textTheme.titleMedium,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'Upload a CAD or 3D file (.step, .blend, .obj, .stl, .fbx) to generate synthetic data and train a YOLO detector.',
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                            const SizedBox(height: 20),
+                            FilledButton.icon(
+                              onPressed: _openNewProjectWizard,
+                              icon: const Icon(Icons.upload_file),
+                              label: const Text('Create First Project'),
+                            ),
+                          ],
+                        ),
                       ),
                     )
-                  : ListView.builder(
-                      padding: const EdgeInsets.all(16),
-                      itemCount: _projects.length,
-                      itemBuilder: (context, index) {
-                        final project = _projects[index];
-                        return Card(
-                          margin: const EdgeInsets.only(bottom: 12),
-                          child: ListTile(
-                            leading: CircleAvatar(
-                              backgroundColor: Colors.blue,
-                              child: Text(
-                                project.name[0].toUpperCase(),
-                                style: const TextStyle(color: Colors.white),
+                  : RefreshIndicator(
+                      onRefresh: _loadProjects,
+                      child: ListView.builder(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 88),
+                        itemCount: _projects.length,
+                        itemBuilder: (context, index) {
+                          final project = _projects[index];
+                          final initial = project.name.trim().isNotEmpty
+                              ? project.name.trim()[0].toUpperCase()
+                              : '?';
+                          final metaParts = <String>[];
+                          if (project.fileType != null &&
+                              project.fileType!.isNotEmpty) {
+                            metaParts.add(project.fileType!.toUpperCase());
+                          }
+                          if (project.fileSizeMb != null &&
+                              project.fileSizeMb! > 0) {
+                            metaParts.add(
+                              '${project.fileSizeMb!.toStringAsFixed(1)} MB',
+                            );
+                          }
+
+                          return Card(
+                            margin: const EdgeInsets.only(bottom: 12),
+                            child: ListTile(
+                              leading: CircleAvatar(
+                                backgroundColor: scheme.primaryContainer,
+                                foregroundColor: scheme.onPrimaryContainer,
+                                child: Text(initial),
                               ),
+                              title: Text(
+                                project.name.isEmpty ? 'Untitled' : project.name,
+                              ),
+                              subtitle: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (project.description != null &&
+                                      project.description!.isNotEmpty)
+                                    Text(
+                                      project.description!,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  if (metaParts.isNotEmpty)
+                                    Text(
+                                      metaParts.join(' · '),
+                                      style: Theme.of(context).textTheme.bodySmall,
+                                    ),
+                                ],
+                              ),
+                              trailing: PopupMenuButton<String>(
+                                onSelected: (action) {
+                                  if (action == 'edit') {
+                                    _editProject(project);
+                                  } else if (action == 'delete') {
+                                    _deleteProject(project);
+                                  }
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: 'edit',
+                                    child: ListTile(
+                                      leading: Icon(Icons.edit_outlined),
+                                      title: Text('Edit'),
+                                      dense: true,
+                                    ),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'delete',
+                                    child: ListTile(
+                                      leading: Icon(Icons.delete_outline),
+                                      title: Text('Delete'),
+                                      dense: true,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              onTap: () async {
+                                await Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) =>
+                                        ProjectDetailScreen(project: project),
+                                  ),
+                                );
+                                if (mounted) {
+                                  _loadProjects();
+                                }
+                              },
                             ),
-                            title: Text(project.name),
-                            subtitle: Text(
-                              project.description ?? 'No description',
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            trailing: const Icon(Icons.chevron_right),
-                            onTap: () {
-                              Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => ProjectDetailScreen(project: project),
-                                ),
-                              );
-                            },
-                          ),
-                        );
-                      },
+                          );
+                        },
+                      ),
                     ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: () async {
-          await Navigator.of(context).push(
-            MaterialPageRoute(builder: (_) => const NewProjectScreen()),
-          );
-          _loadProjects();
-        },
+        onPressed: _openNewProjectWizard,
         tooltip: 'New Project',
         icon: const Icon(Icons.add),
         label: const Text('New Project'),

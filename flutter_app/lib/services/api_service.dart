@@ -1,55 +1,278 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'package:http/http.dart' as http;
+
 import 'package:dio/dio.dart';
+import 'package:http/http.dart' as http;
+
 import '../models/auth_token.dart';
 import '../models/user.dart';
-import '../models/project.dart';
 import '../utils/api_config.dart';
 
-/// API service for backend communication
+/// Structured exception for backend API failures.
+class ApiException implements Exception {
+  final String message;
+  final int? statusCode;
+  final int? retryAfterSeconds;
+
+  const ApiException(
+    this.message, {
+    this.statusCode,
+    this.retryAfterSeconds,
+  });
+
+  bool get isAuthError => statusCode == 401 || statusCode == 403;
+  bool get isRateLimited => statusCode == 429;
+
+  @override
+  String toString() => message;
+}
+
+/// API service for backend communication with unified Bearer auth,
+/// safe error parsing, and automatic 401 token refresh + retry.
 class ApiService {
-  final http.Client _client = http.Client();
-  late final Dio _dio;
+  http.Client _client;
+  Dio _dio;
   AuthToken? _authToken;
 
-  // Singleton pattern
+  /// Optional callback registered by [AuthProvider] to refresh expired access
+  /// tokens when an authenticated request returns HTTP 401.
+  Future<AuthToken?> Function()? onTokenRefresh;
+  Future<AuthToken?>? _inflightRefresh;
+
+  // Singleton pattern for production app code
   static final ApiService _instance = ApiService._internal();
   factory ApiService() => _instance;
-  ApiService._internal() {
-    // Initialize Dio with longer timeout for large file uploads
-    _dio = Dio(BaseOptions(
-      connectTimeout: const Duration(minutes: 5),
-      receiveTimeout: const Duration(minutes: 10),
-      sendTimeout: const Duration(minutes: 10),
-    ));
+
+  ApiService._internal()
+      : _client = http.Client(),
+        _dio = _buildDefaultDio();
+
+  /// Dedicated instance for unit tests with injected clients.
+  ApiService.forTesting({
+    http.Client? client,
+    Dio? dio,
+    this.onTokenRefresh,
+  })  : _client = client ?? http.Client(),
+        _dio = dio ?? _buildDefaultDio();
+
+  static Dio _buildDefaultDio() {
+    return Dio(
+      BaseOptions(
+        connectTimeout: const Duration(minutes: 5),
+        receiveTimeout: const Duration(minutes: 10),
+        sendTimeout: const Duration(minutes: 10),
+      ),
+    );
   }
 
-  /// Get authorization headers
-  Map<String, String> get _headers {
-    final headers = {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-    };
-
-    if (_authToken != null) {
-      headers['Authorization'] = _authToken!.authorizationHeader;
-    }
-
-    return headers;
+  /// Swap HTTP client on singleton if needed for testing.
+  void configureForTesting({http.Client? client, Dio? dio}) {
+    if (client != null) _client = client;
+    if (dio != null) _dio = dio;
   }
 
-  /// Set authentication token
+  /// Set authentication token.
   void setAuthToken(AuthToken token) {
     _authToken = token;
   }
 
-  /// Clear authentication token
+  /// Clear authentication token.
   void clearAuthToken() {
     _authToken = null;
   }
 
-  /// Register new user
+  String? get currentAccessToken => _authToken?.accessToken;
+
+  Map<String, String> _authJsonHeaders(String token) => {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Authorization': 'Bearer $token',
+      };
+
+  String _resolveToken(String? explicitToken) {
+    final token = _authToken?.accessToken ?? explicitToken;
+    if (token == null || token.isEmpty) {
+      throw const ApiException('Not authenticated', statusCode: 401);
+    }
+    return token;
+  }
+
+  Future<String?> _refreshTokenCoalesced() async {
+    final refresher = onTokenRefresh;
+    if (refresher == null) return null;
+
+    _inflightRefresh ??= refresher().whenComplete(() {
+      _inflightRefresh = null;
+    });
+
+    try {
+      final refreshed = await _inflightRefresh;
+      if (refreshed != null) {
+        _authToken = refreshed;
+        return refreshed.accessToken;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Execute an authenticated `http` request, refreshing once on 401.
+  Future<http.Response> _sendAuthorized(
+    String? explicitToken,
+    Future<http.Response> Function(String token) request,
+  ) async {
+    final initialToken = _resolveToken(explicitToken);
+    var response = await request(initialToken);
+
+    if (response.statusCode == 401) {
+      final newToken = await _refreshTokenCoalesced();
+      if (newToken != null && newToken.isNotEmpty) {
+        response = await request(newToken);
+      }
+    }
+    return response;
+  }
+
+  /// Execute an authenticated `Dio` request, refreshing once on 401.
+  Future<Response<T>> _sendAuthorizedDio<T>(
+    String? explicitToken,
+    Future<Response<T>> Function(String token) request,
+  ) async {
+    final initialToken = _resolveToken(explicitToken);
+    try {
+      return await request(initialToken);
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        final newToken = await _refreshTokenCoalesced();
+        if (newToken != null && newToken.isNotEmpty) {
+          return await request(newToken);
+        }
+      }
+      throw _dioExceptionToApiException(e);
+    }
+  }
+
+  /// Parse backend error bodies safely (handles JSON string details, FastAPI
+  /// 422 validation error lists, 429 Retry-After, and non-JSON HTML responses).
+  static ApiException parseErrorResponse(
+    int statusCode,
+    String body, {
+    Map<String, String>? headers,
+    String fallback = 'Request failed',
+  }) {
+    final retryAfter = _parseRetryAfter(headers);
+
+    if (statusCode == 429) {
+      final waitMsg = retryAfter != null
+          ? 'Too many requests. Please wait ${retryAfter}s and try again.'
+          : 'Too many requests. Please try again shortly.';
+      return ApiException(
+        waitMsg,
+        statusCode: statusCode,
+        retryAfterSeconds: retryAfter,
+      );
+    }
+
+    String message = fallback;
+    final trimmed = body.trim();
+    if (trimmed.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        final extracted = _extractDetail(decoded);
+        if (extracted != null && extracted.isNotEmpty) {
+          message = extracted;
+        }
+      } catch (_) {
+        // Non-JSON response (e.g. nginx 502/503 HTML page)
+        if (!trimmed.startsWith('<')) {
+          message = trimmed.length > 200
+              ? '${trimmed.substring(0, 200)}…'
+              : trimmed;
+        } else {
+          message = '$fallback (HTTP $statusCode)';
+        }
+      }
+    } else {
+      message = '$fallback (HTTP $statusCode)';
+    }
+
+    return ApiException(
+      message,
+      statusCode: statusCode,
+      retryAfterSeconds: retryAfter,
+    );
+  }
+
+  static String? _extractDetail(dynamic decoded) {
+    if (decoded is Map) {
+      final detail = decoded['detail'] ?? decoded['message'] ?? decoded['error'];
+      if (detail is String) return detail;
+      if (detail is List) {
+        final parts = detail
+            .map((item) {
+              if (item is Map && item['msg'] != null) {
+                final loc = item['loc'];
+                final field = loc is List && loc.isNotEmpty ? '${loc.last}: ' : '';
+                return '$field${item['msg']}';
+              }
+              return item.toString();
+            })
+            .where((s) => s.isNotEmpty)
+            .toList();
+        if (parts.isNotEmpty) return parts.join('; ');
+      }
+    }
+    return null;
+  }
+
+  static int? _parseRetryAfter(Map<String, String>? headers) {
+    if (headers == null) return null;
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == 'retry-after') {
+        return int.tryParse(entry.value.trim());
+      }
+    }
+    return null;
+  }
+
+  static ApiException _dioExceptionToApiException(DioException e) {
+    if (e.type == DioExceptionType.connectionTimeout) {
+      return const ApiException(
+        'Connection timeout. Please check your network connection.',
+      );
+    } else if (e.type == DioExceptionType.sendTimeout) {
+      return const ApiException(
+        'Upload timeout. The file is too large or the connection is too slow.',
+      );
+    } else if (e.type == DioExceptionType.receiveTimeout) {
+      return const ApiException('Server response timeout. Please try again.');
+    } else if (e.response != null) {
+      final status = e.response!.statusCode ?? 500;
+      final data = e.response!.data;
+      final rawBody = data is String
+          ? data
+          : (data != null ? jsonEncode(data) : '');
+      final headerMap = <String, String>{};
+      e.response!.headers.forEach((k, v) {
+        if (v.isNotEmpty) headerMap[k] = v.first;
+      });
+      return parseErrorResponse(
+        status,
+        rawBody,
+        headers: headerMap,
+        fallback: 'Request failed',
+      );
+    }
+    return ApiException('Network error: ${e.message ?? 'Connection failed'}');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Authentication
+  // ---------------------------------------------------------------------------
+
+  /// Register a new user.
   Future<User> register({
     required String email,
     required String password,
@@ -57,597 +280,485 @@ class ApiService {
   }) async {
     final response = await _client.post(
       Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authRegister}'),
-      headers: {'Content-Type': 'application/json'},
+      headers: const {'Content-Type': 'application/json'},
       body: jsonEncode({
         'email': email,
         'password': password,
-        if (fullName != null) 'full_name': fullName,
+        if (fullName != null && fullName.isNotEmpty) 'full_name': fullName,
       }),
     );
 
     if (response.statusCode == 201) {
-      return User.fromJson(jsonDecode(response.body));
-    } else {
-      final error = jsonDecode(response.body);
-      throw Exception(error['detail'] ?? 'Registration failed');
+      return User.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
     }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Registration failed',
+    );
   }
 
-  /// Login user
+  /// Login with email and password.
   Future<AuthToken> login({
     required String email,
     required String password,
   }) async {
-    final url = '${ApiConfig.baseUrl}${ApiConfig.authLogin}';
-    print('🌐 ApiService: POST $url');
-    print('🌐 ApiService: Email: $email');
-
     final response = await _client.post(
-      Uri.parse(url),
-      headers: {'Content-Type': 'application/json'},
+      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authLogin}'),
+      headers: const {'Content-Type': 'application/json'},
       body: jsonEncode({
         'email': email,
         'password': password,
       }),
     );
 
-    print('🌐 ApiService: Response status: ${response.statusCode}');
-    print('🌐 ApiService: Response body: ${response.body}');
-
     if (response.statusCode == 200) {
-      final token = AuthToken.fromJson(jsonDecode(response.body));
+      final token =
+          AuthToken.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
       setAuthToken(token);
       return token;
-    } else {
-      final error = jsonDecode(response.body);
-      final errorMessage = error['detail'] ?? 'Login failed';
-      print('❌ ApiService: Login error: $errorMessage');
-      throw Exception(errorMessage);
     }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Login failed',
+    );
   }
 
-  /// Refresh access token
+  /// Refresh access token using refresh token.
   Future<AuthToken> refreshToken(String refreshToken) async {
     final response = await _client.post(
       Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authRefresh}'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'refresh_token': refreshToken,
-      }),
+      headers: const {'Content-Type': 'application/json'},
+      body: jsonEncode({'refresh_token': refreshToken}),
     );
 
     if (response.statusCode == 200) {
-      final token = AuthToken.fromJson(jsonDecode(response.body));
+      final token =
+          AuthToken.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
       setAuthToken(token);
       return token;
-    } else {
-      throw Exception('Token refresh failed');
+    }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Token refresh failed',
+    );
+  }
+
+  /// Get current authenticated user profile (`GET /api/v1/auth/me`).
+  Future<User> getCurrentUser([String? token]) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authMe}'),
+        headers: _authJsonHeaders(t),
+      ),
+    );
+
+    if (response.statusCode == 200) {
+      return User.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+    }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to load user profile',
+    );
+  }
+
+  /// Change password (`POST /api/v1/auth/change-password`).
+  Future<void> changePassword({
+    String? token,
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.post(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.authChangePassword}'),
+        headers: _authJsonHeaders(t),
+        body: jsonEncode({
+          'current_password': currentPassword,
+          'new_password': newPassword,
+        }),
+      ),
+    );
+
+    if (response.statusCode != 200 && response.statusCode != 204) {
+      throw parseErrorResponse(
+        response.statusCode,
+        response.body,
+        headers: response.headers,
+        fallback: 'Failed to change password',
+      );
     }
   }
 
-  /// Get user projects
-  Future<List<dynamic>> getProjects(String token) async {
-    final response = await _client.get(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/'),
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
+  // ---------------------------------------------------------------------------
+  // Projects
+  // ---------------------------------------------------------------------------
+
+  /// Get user projects (requests up to [pageSize] items, default 100).
+  Future<List<dynamic>> getProjects(
+    String? token, {
+    int page = 1,
+    int pageSize = 100,
+  }) async {
+    final uri = Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/').replace(
+      queryParameters: {
+        'page': page.toString(),
+        'page_size': pageSize.toString(),
       },
+    );
+
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(uri, headers: _authJsonHeaders(t)),
     );
 
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
-      // Backend returns list directly or wrapped in 'projects' key
-      if (data is List) {
-        return data;
-      } else if (data is Map && data.containsKey('projects')) {
+      if (data is List) return data;
+      if (data is Map && data['projects'] is List) {
         return data['projects'] as List<dynamic>;
       }
       return [];
-    } else {
-      throw Exception('Failed to load projects');
     }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to load projects',
+    );
   }
 
-  /// Get class names configured for a project (from its class map).
-  /// Returns null when the project has no explicit class map set.
-  Future<List<String>?> getProjectClassNames(String token, String projectId) async {
-    final response = await _client.get(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId/class-map'),
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      },
+  /// Update project metadata (`PATCH /api/v1/projects/{id}`).
+  Future<Map<String, dynamic>> updateProject(
+    String? token,
+    String projectId, {
+    String? name,
+    String? description,
+    Map<String, dynamic>? classMap,
+  }) async {
+    final payload = <String, dynamic>{
+      if (name != null) 'name': name,
+      if (description != null) 'description': description,
+      if (classMap != null) 'class_map': classMap,
+    };
+
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.patch(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId'),
+        headers: _authJsonHeaders(t),
+        body: jsonEncode(payload),
+      ),
     );
 
     if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      final names = data['class_names'];
-      if (names is List) {
-        return names.map((n) => n.toString()).toList();
-      }
-      return null;
-    } else if (response.statusCode == 404) {
-      return null;
-    } else {
-      throw Exception('Failed to load project class map');
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to update project',
+    );
+  }
+
+  /// Delete a project (`DELETE /api/v1/projects/{id}`).
+  Future<void> deleteProject(String? token, String projectId) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.delete(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId'),
+        headers: _authJsonHeaders(t),
+      ),
+    );
+
+    if (response.statusCode != 204 && response.statusCode != 200) {
+      throw parseErrorResponse(
+        response.statusCode,
+        response.body,
+        headers: response.headers,
+        fallback: 'Failed to delete project',
+      );
     }
   }
 
-  /// Full class map for a project: {object_to_class, class_names, source}.
-  /// Returns null when no explicit class map is set (404).
+  /// Full class map for a project: `{object_to_class, class_names, source}`.
+  /// Returns `null` when no explicit class map is set (404).
   Future<Map<String, dynamic>?> getProjectClassMap(
-      String token, String projectId) async {
-    final response = await _client.get(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId/class-map'),
-      headers: _authJson(token),
+    String? token,
+    String projectId,
+  ) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(
+        Uri.parse(
+          '${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId/class-map',
+        ),
+        headers: _authJsonHeaders(t),
+      ),
     );
     if (response.statusCode == 200) {
-      return jsonDecode(response.body) as Map<String, dynamic>;
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
     } else if (response.statusCode == 404) {
       return null;
     }
-    throw Exception('Failed to load class map (${response.statusCode})');
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to load class map',
+    );
   }
 
-  /// Set/override a project's class map via PATCH /projects/{id}.
-  /// [classMap] is either {object: index} or
-  /// {object_to_class:{...}, class_names:[...]}.
+  /// Set/override a project's class map via `PATCH /projects/{id}`.
   Future<void> setProjectClassMap(
-      String token, String projectId, Map<String, dynamic> classMap) async {
-    final response = await _client.patch(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId'),
-      headers: _authJson(token),
-      body: jsonEncode({'class_map': classMap}),
-    );
-    if (response.statusCode != 200) {
-      throw Exception('Failed to set class map (${response.statusCode})');
-    }
+    String? token,
+    String projectId,
+    Map<String, dynamic> classMap,
+  ) async {
+    await updateProject(token, projectId, classMap: classMap);
   }
 
   /// Recognized manufacturing features for a STEP project.
-  /// Returns {project_id, features:[...], total, class_names:[...]}.
+  /// Returns `{project_id, features:[...], total, class_names:[...]}` or `null`.
   Future<Map<String, dynamic>?> getProjectFeatures(
-      String token, String projectId) async {
-    final response = await _client.get(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId/features'),
-      headers: _authJson(token),
+    String? token,
+    String projectId,
+  ) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(
+        Uri.parse(
+          '${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId/features',
+        ),
+        headers: _authJsonHeaders(t),
+      ),
     );
     if (response.statusCode == 200) {
-      return jsonDecode(response.body) as Map<String, dynamic>;
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
     } else if (response.statusCode == 404) {
       return null;
     }
-    throw Exception('Failed to load features (${response.statusCode})');
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to load project features',
+    );
   }
 
-  /// Upload any supported design file (.step/.stp/.blend/.obj/.stl/.fbx).
-  /// Creates a project from (name, file) and returns the project map.
+  /// Upload any supported design file (`.step/.stp/.blend/.obj/.stl/.fbx`).
+  /// Creates a project from `(name, file)` and returns the project map.
   Future<Map<String, dynamic>> uploadProjectFile({
-    required String token,
+    String? token,
     required String name,
+    String? description,
     required String filePath,
     Function(int sent, int total)? onProgress,
   }) async {
     final fileName = filePath.split(Platform.pathSeparator).last;
-    final formData = FormData.fromMap({
-      'name': name,
-      'file': await MultipartFile.fromFile(filePath, filename: fileName),
+    final resp = await _sendAuthorizedDio<dynamic>(token, (t) async {
+      final formData = FormData.fromMap({
+        'name': name,
+        if (description != null && description.isNotEmpty)
+          'description': description,
+        'file': await MultipartFile.fromFile(filePath, filename: fileName),
+      });
+      return _dio.post<dynamic>(
+        '${ApiConfig.baseUrl}${ApiConfig.projectsUpload}',
+        data: formData,
+        options: Options(headers: {'Authorization': 'Bearer $t'}),
+        onSendProgress: (s, total) => onProgress?.call(s, total),
+      );
     });
-    final resp = await _dio.post(
-      '${ApiConfig.baseUrl}${ApiConfig.projects}/upload',
-      data: formData,
-      options: Options(headers: {'Authorization': 'Bearer $token'}),
-      onSendProgress: (s, t) => onProgress?.call(s, t),
-    );
+
     if (resp.statusCode != 201 && resp.statusCode != 200) {
-      throw Exception('Upload failed (${resp.statusCode})');
+      throw parseErrorResponse(
+        resp.statusCode ?? 500,
+        resp.data?.toString() ?? '',
+        fallback: 'Upload failed',
+      );
     }
     return Map<String, dynamic>.from(resp.data as Map);
   }
 
+  // ---------------------------------------------------------------------------
+  // Jobs
+  // ---------------------------------------------------------------------------
+
+  /// Create a render or train job (`POST /api/v1/jobs/`).
+  Future<Map<String, dynamic>> createJob({
+    String? token,
+    required String projectId,
+    required String jobType,
+    required Map<String, dynamic> config,
+  }) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.post(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/'),
+        headers: _authJsonHeaders(t),
+        body: jsonEncode({
+          'project_id': projectId,
+          'job_type': jobType,
+          'config': config,
+        }),
+      ),
+    );
+
+    if (response.statusCode == 201 || response.statusCode == 200) {
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to create job',
+    );
+  }
+
+  /// Create a YOLO training job with validated backend keys (`job_type: 'train'`).
+  Future<Map<String, dynamic>> createTrainingJob(
+    String? token, {
+    required String projectId,
+    String model = 'yolov8n',
+    int epochs = 50,
+    int batchSize = 16,
+    int imgsz = 320,
+  }) {
+    return createJob(
+      token: token,
+      projectId: projectId,
+      jobType: 'train',
+      config: {
+        'model': model,
+        'epochs': epochs,
+        'batch_size': batchSize,
+        'imgsz': imgsz,
+      },
+    );
+  }
+
+  /// Get single job details (`GET /api/v1/jobs/{id}`).
+  Future<Map<String, dynamic>> getJob(String? token, String jobId) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/$jobId'),
+        headers: _authJsonHeaders(t),
+      ),
+    );
+
+    if (response.statusCode == 200) {
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to load job status',
+    );
+  }
+
+  /// List jobs, optionally filtered by project (requests up to [pageSize], default 100).
+  Future<List<dynamic>> getTrainingJobs(
+    String? token, [
+    String? projectId,
+    int page = 1,
+    int pageSize = 100,
+  ]) async {
+    final queryParams = <String, String>{
+      'page': page.toString(),
+      'page_size': pageSize.toString(),
+      if (projectId != null) 'project_id': projectId,
+    };
+    final uri = Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/')
+        .replace(queryParameters: queryParams);
+
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(uri, headers: _authJsonHeaders(t)),
+    );
+
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body);
+      if (data is List) return data;
+      if (data is Map && data['jobs'] is List) {
+        return data['jobs'] as List<dynamic>;
+      }
+      return [];
+    }
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to load jobs',
+    );
+  }
+
   /// List annotated preview filenames for a render job.
-  Future<List<String>> getJobPreviews(String token, String jobId) async {
-    final response = await _client.get(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/$jobId/previews'),
-      headers: _authJson(token),
+  Future<List<String>> getJobPreviews(String? token, String jobId) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/$jobId/previews'),
+        headers: _authJsonHeaders(t),
+      ),
     );
     if (response.statusCode == 200) {
       final data = jsonDecode(response.body);
-      final list = data['previews'];
+      final list = data is Map ? data['previews'] : null;
       return list is List ? list.map((e) => e.toString()).toList() : [];
     } else if (response.statusCode == 404) {
       return [];
     }
-    throw Exception('Failed to list previews (${response.statusCode})');
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to list previews',
+    );
   }
 
   /// Full URL for a single annotated preview image (needs auth header).
   String jobPreviewUrl(String jobId, String filename) =>
       '${ApiConfig.baseUrl}${ApiConfig.jobs}/$jobId/previews/$filename';
 
-  /// Class names for a trained model (JSON).
-  Future<List<String>> getModelClassNames(String token, String modelId) async {
-    final response = await _client.get(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.models}/$modelId/class-names'),
-      headers: _authJson(token),
-    );
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      final list = data['class_names'];
-      return list is List ? list.map((e) => e.toString()).toList() : [];
-    }
-    return [];
-  }
-
-  /// Cancel a job.
-  Future<void> cancelJob(String token, String jobId) async {
-    final response = await _client.delete(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/$jobId'),
-      headers: _authJson(token),
+  /// Cancel an active job (`DELETE /api/v1/jobs/{id}`).
+  Future<void> cancelJob(String? token, String jobId) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.delete(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/$jobId'),
+        headers: _authJsonHeaders(t),
+      ),
     );
     if (response.statusCode != 204 && response.statusCode != 200) {
-      throw Exception('Failed to cancel job (${response.statusCode})');
-    }
-  }
-
-  Map<String, String> _authJson(String token) => {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      };
-
-  /// Create new project
-  Future<Map<String, dynamic>> createProject(
-    String token,
-    String name,
-    String? description,
-  ) async {
-    try {
-      final response = await _client.post(
-        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/'),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $token',
-        },
-        body: jsonEncode({
-          'name': name,
-          if (description != null && description.isNotEmpty) 'description': description,
-        }),
+      throw parseErrorResponse(
+        response.statusCode,
+        response.body,
+        headers: response.headers,
+        fallback: 'Failed to cancel job',
       );
-
-      print('Create project response status: ${response.statusCode}');
-      print('Create project response body: ${response.body}');
-
-      if (response.statusCode == 201 || response.statusCode == 200) {
-        if (response.body.isEmpty) {
-          return {'message': 'Project created successfully'};
-        }
-        return jsonDecode(response.body);
-      } else {
-        // Try to parse error response
-        String errorMessage = 'Failed to create project';
-        try {
-          final error = jsonDecode(response.body);
-          errorMessage = error['detail'] ?? error['message'] ?? errorMessage;
-        } catch (e) {
-          // If response isn't JSON, use the raw body
-          errorMessage = response.body.isNotEmpty
-              ? response.body
-              : 'Server returned status ${response.statusCode}';
-        }
-        throw Exception(errorMessage);
-      }
-    } catch (e) {
-      print('Create project error: $e');
-      if (e is FormatException) {
-        throw Exception('Invalid response format from server. Please check backend.');
-      }
-      rethrow;
     }
   }
 
-  /// Create job
-  Future<Map<String, dynamic>> createJob({
-    required String projectId,
-    required String jobType,
-    required Map<String, dynamic> config,
-  }) async {
-    final response = await _client.post(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/'),
-      headers: _headers,
-      body: jsonEncode({
-        'project_id': projectId,
-        'job_type': jobType,
-        'config': config,
-      }),
-    );
-
-    if (response.statusCode == 201) {
-      return jsonDecode(response.body);
-    } else {
-      throw Exception('Failed to create job');
-    }
-  }
-
-  /// Get job status
-  Future<Map<String, dynamic>> getJobStatus(String jobId) async {
-    final response = await _client.get(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/$jobId'),
-      headers: _headers,
-    );
-
-    if (response.statusCode == 200) {
-      return jsonDecode(response.body);
-    } else {
-      throw Exception('Failed to get job status');
-    }
-  }
-
-  /// Create training job
-  Future<Map<String, dynamic>> createTrainingJob(
-    String token,
-    String projectId,
-    String modelType,
-    int epochs,
-    int batchSize,
-    int imageSize, {
-    required String datasetId,
-  }) async {
-    final response = await _client.post(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/'),
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      },
-      body: jsonEncode({
-        'project_id': projectId,
-        'job_type': 'training',
-        'config': {
-          'model_type': modelType,
-          'epochs': epochs,
-          'batch_size': batchSize,
-          'image_size': imageSize,
-          'dataset_id': datasetId,
-        },
-      }),
-    );
-
-    if (response.statusCode == 201 || response.statusCode == 200) {
-      return jsonDecode(response.body);
-    } else {
-      final error = jsonDecode(response.body);
-      throw Exception(error['detail'] ?? 'Failed to create training job');
-    }
-  }
-
-  /// Get jobs, optionally filtered by project.
-  /// The backend exposes filtering via /jobs/?project_id=… (there is no
-  /// /projects/{id}/training route — that path 404s).
-  Future<List<dynamic>> getTrainingJobs(String token, [String? projectId]) async {
-    final uri = Uri.parse('${ApiConfig.baseUrl}${ApiConfig.jobs}/').replace(
-      queryParameters: projectId != null ? {'project_id': projectId} : null,
-    );
-
-    final response = await _client.get(
-      uri,
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      },
-    );
-
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      if (data is List) {
-        return data;
-      } else if (data is Map && data.containsKey('jobs')) {
-        return data['jobs'] as List<dynamic>;
-      }
-      return [];
-    } else {
-      throw Exception('Failed to load jobs (${response.statusCode})');
-    }
-  }
-
-  /// Get datasets for a project
-  Future<List<dynamic>> getDatasets(String token, String projectId) async {
-    final response = await _client.get(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId/datasets/'),
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      },
-    );
-
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      if (data is List) {
-        return data;
-      } else if (data is Map && data.containsKey('datasets')) {
-        return data['datasets'] as List<dynamic>;
-      }
-      return [];
-    } else {
-      throw Exception('Failed to load datasets');
-    }
-  }
-
-  /// Upload dataset (images and annotations)
-  Future<Map<String, dynamic>> uploadDataset(
-    String token,
-    String projectId,
-    List<String> imagePaths,
-    List<String> annotationPaths, {
-    Function(int uploaded, int total)? onProgress,
-  }) async {
-    final request = http.MultipartRequest(
-      'POST',
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.projects}/$projectId/datasets/upload'),
-    );
-
-    request.headers.addAll({
-      'Authorization': 'Bearer $token',
-    });
-
-    // Add image files
-    for (int i = 0; i < imagePaths.length; i++) {
-      final file = File(imagePaths[i]);
-      request.files.add(await http.MultipartFile.fromPath(
-        'images',
-        file.path,
-        filename: file.path.split(Platform.pathSeparator).last,
-      ));
-
-      // Add corresponding annotation if exists
-      if (i < annotationPaths.length) {
-        final annotFile = File(annotationPaths[i]);
-        request.files.add(await http.MultipartFile.fromPath(
-          'annotations',
-          annotFile.path,
-          filename: annotFile.path.split(Platform.pathSeparator).last,
-        ));
-      }
-
-      onProgress?.call(i + 1, imagePaths.length);
-    }
-
-    final response = await _client.send(request);
-    final responseBody = await response.stream.bytesToString();
-
-    if (response.statusCode == 201 || response.statusCode == 200) {
-      return jsonDecode(responseBody);
-    } else {
-      final error = jsonDecode(responseBody);
-      throw Exception(error['detail'] ?? 'Failed to upload dataset');
-    }
-  }
-
-  /// Upload Blender file for synthetic data generation
-  /// This is a two-step process:
-  /// 1. Upload the .blend file to /projects/upload
-  /// 2. Create a rendering job via /jobs/
-  Future<Map<String, dynamic>> uploadBlenderFile({
-    required String token,
-    required String projectName,
-    required String blenderFilePath,
-    int numRenders = 100,
-    int resolutionX = 640,
-    int resolutionY = 640,
-    int samples = 64,
-    bool randomizeCamera = true,
-    bool randomizeLighting = true,
-    Function(int, int)? onProgress,
-  }) async {
-    try {
-      print('📤 Step 1: Uploading Blender file with Dio...');
-
-      // Get file info
-      final file = File(blenderFilePath);
-      final fileLength = await file.length();
-      final fileName = file.path.split(Platform.pathSeparator).last;
-
-      print('📁 File: $fileName (${(fileLength / 1024 / 1024).toStringAsFixed(2)} MB)');
-
-      // Step 1: Upload the Blender file to /projects/upload using Dio.
-      // This endpoint CREATES a project from (name, file) and returns its id.
-      final formData = FormData.fromMap({
-        'name': projectName,
-        'file': await MultipartFile.fromFile(
-          blenderFilePath,
-          filename: fileName,
-        ),
-      });
-
-      final uploadResponse = await _dio.post(
-        '${ApiConfig.baseUrl}${ApiConfig.projects}/upload',
-        data: formData,
-        options: Options(
-          headers: {
-            'Authorization': 'Bearer $token',
-          },
-        ),
-        onSendProgress: (sent, total) {
-          print('📊 Upload progress: ${(sent / total * 100).toStringAsFixed(1)}% ($sent / $total bytes)');
-          onProgress?.call(sent, total);
-        },
-      );
-
-      if (uploadResponse.statusCode != 201 && uploadResponse.statusCode != 200) {
-        final error = uploadResponse.data;
-        throw Exception(error['detail'] ?? 'Failed to upload Blender file');
-      }
-
-      final uploadResult = uploadResponse.data;
-      // The created project's id — render must target THIS project (which
-      // owns the uploaded .blend), not any pre-existing one.
-      final newProjectId = uploadResult['id'];
-
-      print('✅ Step 1 complete: project created with file: $newProjectId');
-      print('📋 Step 2: Creating rendering job...');
-
-      // Step 2: Create a rendering job
-      final jobResponse = await _dio.post(
-        '${ApiConfig.baseUrl}${ApiConfig.jobs}/',
-        data: {
-          'project_id': newProjectId,
-          'job_type': 'render',
-          'config': {
-            'num_renders': numRenders,
-            'resolution_x': resolutionX,
-            'resolution_y': resolutionY,
-            'eevee_samples': samples,
-            'randomize_camera': randomizeCamera,
-            'randomize_lighting': randomizeLighting,
-          },
-        },
-        options: Options(
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer $token',
-          },
-        ),
-      );
-
-      if (jobResponse.statusCode != 201 && jobResponse.statusCode != 200) {
-        final error = jobResponse.data;
-        throw Exception(error['detail'] ?? 'Failed to create rendering job');
-      }
-
-      final jobResult = jobResponse.data;
-      print('✅ Step 2 complete: Rendering job created with ID: ${jobResult['id']}');
-
-      return {
-        'project_id': newProjectId,
-        'job_id': jobResult['id'],
-        'job': jobResult,
-      };
-    } on DioException catch (e) {
-      print('❌ Dio Error in uploadBlenderFile:');
-      print('   Type: ${e.type}');
-      print('   Message: ${e.message}');
-      print('   Response: ${e.response?.data}');
-
-      if (e.type == DioExceptionType.connectionTimeout) {
-        throw Exception('Connection timeout. Please check your network connection.');
-      } else if (e.type == DioExceptionType.sendTimeout) {
-        throw Exception('Upload timeout. The file is too large or connection is too slow.');
-      } else if (e.type == DioExceptionType.receiveTimeout) {
-        throw Exception('Server response timeout. Please try again.');
-      } else if (e.response != null) {
-        final error = e.response!.data;
-        throw Exception(error['detail'] ?? error['message'] ?? 'Upload failed');
-      } else {
-        throw Exception('Network error: ${e.message}');
-      }
-    } catch (e) {
-      print('❌ Error in uploadBlenderFile: $e');
-      rethrow;
-    }
-  }
+  // ---------------------------------------------------------------------------
+  // Models
+  // ---------------------------------------------------------------------------
 
   /// List trained models for the current user.
   Future<List<Map<String, dynamic>>> getModels(
-    String token, {
+    String? token, {
+    String? projectId,
     int page = 1,
     int pageSize = 50,
   }) async {
@@ -655,15 +766,13 @@ class ApiService {
       queryParameters: {
         'page': page.toString(),
         'page_size': pageSize.toString(),
+        if (projectId != null) 'project_id': projectId,
       },
     );
 
-    final response = await _client.get(
-      uri,
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      },
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(uri, headers: _authJsonHeaders(t)),
     );
 
     if (response.statusCode == 200) {
@@ -675,88 +784,56 @@ class ApiService {
       }
       return [];
     }
-
-    final error = jsonDecode(response.body);
-    throw Exception(error['detail'] ?? 'Failed to load models');
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to load models',
+    );
   }
 
-  /// List trained models for a specific project.
-  Future<List<Map<String, dynamic>>> getModelsForProject(
-    String token,
-    String projectId, {
-    int page = 1,
-    int pageSize = 50,
-  }) async {
-    final uri = Uri.parse('${ApiConfig.baseUrl}${ApiConfig.models}/').replace(
-      queryParameters: {
-        'project_id': projectId,
-        'page': page.toString(),
-        'page_size': pageSize.toString(),
-      },
+  /// Get details for a single trained model (`GET /api/v1/models/{id}`).
+  Future<Map<String, dynamic>?> getModel(String? token, String modelId) async {
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.get(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.models}/$modelId'),
+        headers: _authJsonHeaders(t),
+      ),
     );
-
-    final response = await _client.get(
-      uri,
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      },
-    );
-
     if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      if (data is Map && data['models'] is List) {
-        return (data['models'] as List)
-            .map((m) => Map<String, dynamic>.from(m as Map))
-            .toList();
-      }
-      return [];
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    } else if (response.statusCode == 404) {
+      return null;
     }
-
-    final error = jsonDecode(response.body);
-    throw Exception(error['detail'] ?? 'Failed to load models');
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Failed to load model',
+    );
   }
 
-  /// Download model file with progress
+  /// Stream-download PyTorch model weights directly to disk.
   Future<void> downloadModel(
-    String token,
+    String? token,
     String modelId,
     String savePath, {
     Function(int received, int total)? onProgress,
   }) async {
-    final request = http.Request(
-      'GET',
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.models}/$modelId/download'),
-    );
-    request.headers.addAll({
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer $token',
+    await _sendAuthorizedDio<dynamic>(token, (t) {
+      return _dio.download(
+        '${ApiConfig.baseUrl}${ApiConfig.models}/$modelId/download',
+        savePath,
+        options: Options(headers: {'Authorization': 'Bearer $t'}),
+        onReceiveProgress: onProgress,
+      );
     });
-
-    final response = await _client.send(request);
-
-    if (response.statusCode == 200) {
-      final contentLength = response.contentLength ?? 0;
-      int received = 0;
-      final List<int> bytes = [];
-
-      await for (var chunk in response.stream) {
-        bytes.addAll(chunk);
-        received += chunk.length;
-        onProgress?.call(received, contentLength);
-      }
-
-      final file = File(savePath);
-      await file.writeAsBytes(bytes);
-    } else {
-      throw Exception('Failed to download model');
-    }
   }
 
   /// Trigger server-side export of a trained model to the given format.
-  /// Returns the export_path from the server response.
   Future<Map<String, dynamic>> exportModel(
-    String token,
+    String? token,
     String modelId, {
     String format = 'tflite',
     int imgsz = 640,
@@ -764,63 +841,89 @@ class ApiService {
     bool half = false,
     bool int8 = false,
   }) async {
-    final response = await _client.post(
-      Uri.parse('${ApiConfig.baseUrl}${ApiConfig.models}/$modelId/export'),
-      headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer $token'},
-      body: jsonEncode({
-        'format': format,
-        'imgsz': imgsz,
-        'optimize': optimize,
-        'half': half,
-        'int8': int8,
-        'simplify': true,
-        'batch': 1,
-      }),
+    final response = await _sendAuthorized(
+      token,
+      (t) => _client.post(
+        Uri.parse('${ApiConfig.baseUrl}${ApiConfig.models}/$modelId/export'),
+        headers: _authJsonHeaders(t),
+        body: jsonEncode({
+          'format': format,
+          'imgsz': imgsz,
+          'optimize': optimize,
+          'half': half,
+          'int8': int8,
+          'simplify': true,
+          'batch': 1,
+        }),
+      ),
     );
 
     if (response.statusCode == 200) {
-      return jsonDecode(response.body) as Map<String, dynamic>;
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
     }
-    throw Exception('Export failed (${response.statusCode}): ${response.body}');
+    throw parseErrorResponse(
+      response.statusCode,
+      response.body,
+      headers: response.headers,
+      fallback: 'Model export failed',
+    );
   }
 
-  /// Download an already-exported model file (TFLite, ONNX, etc.) to savePath.
+  /// Stream-download an already-exported model file directly to [savePath].
   Future<void> downloadExportedModel(
-    String token,
+    String? token,
     String modelId,
     String format,
     String savePath, {
     Function(int received, int total)? onProgress,
   }) async {
-    await _dio.download(
-      '${ApiConfig.baseUrl}${ApiConfig.models}/$modelId/export/$format/download',
-      savePath,
-      options: Options(headers: {'Authorization': 'Bearer $token'}),
-      onReceiveProgress: onProgress,
-    );
+    await _sendAuthorizedDio<dynamic>(token, (t) {
+      return _dio.download(
+        '${ApiConfig.baseUrl}${ApiConfig.models}/$modelId/export/$format/download',
+        savePath,
+        options: Options(headers: {'Authorization': 'Bearer $t'}),
+        onReceiveProgress: onProgress,
+      );
+    });
   }
 
-  /// Download the labels .txt file for a trained model.
-  Future<void> downloadModelLabels(
-    String token,
+  /// Download the labels `.txt` file for a trained model.
+  /// Returns `false` if the server responds 404 (no class names recorded).
+  Future<bool> downloadModelLabels(
+    String? token,
     String modelId,
     String savePath,
   ) async {
-    await _dio.download(
-      '${ApiConfig.baseUrl}${ApiConfig.models}/$modelId/labels',
-      savePath,
-      options: Options(headers: {'Authorization': 'Bearer $token'}),
-    );
+    try {
+      await _sendAuthorizedDio<dynamic>(token, (t) {
+        return _dio.download(
+          '${ApiConfig.baseUrl}${ApiConfig.models}/$modelId/labels',
+          savePath,
+          options: Options(headers: {'Authorization': 'Bearer $t'}),
+        );
+      });
+      return true;
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) {
+        final f = File(savePath);
+        if (await f.exists()) {
+          await f.delete();
+        }
+        return false;
+      }
+      rethrow;
+    }
   }
 
-  /// Full TFLite package download: export → download .tflite → download labels.txt.
+  /// Full TFLite package download: export -> download `.tflite` -> download `labels.txt`.
   ///
-  /// Saves model as [modelDir]/model.tflite and labels as [modelDir]/labels.txt.
-  /// Returns the tflite file path on success.
+  /// Uses [imgsz] matching the model's training image size (defaults to 640).
+  /// Missing labels (404) are handled gracefully without failing the download.
   Future<String> downloadTFLitePackage(
-    String token,
+    String? token,
     String modelId,
     String modelDir, {
+    int imgsz = 640,
     Function(String stage, int received, int total)? onProgress,
   }) async {
     final dir = Directory(modelDir);
@@ -828,26 +931,36 @@ class ApiService {
 
     // 1 — trigger export
     onProgress?.call('exporting', 0, 1);
-    final exportResult = await exportModel(token, modelId, format: 'tflite');
+    final exportResult = await exportModel(
+      token,
+      modelId,
+      format: 'tflite',
+      imgsz: imgsz,
+    );
     if (exportResult['success'] != true) {
-      throw Exception('Export failed: ${exportResult['error_message']}');
+      throw ApiException(
+        'Export failed: ${exportResult['error_message'] ?? 'Unknown error'}',
+      );
     }
 
     // 2 — download TFLite file
     final tflitePath = '$modelDir/model.tflite';
     await downloadExportedModel(
-      token, modelId, 'tflite', tflitePath,
+      token,
+      modelId,
+      'tflite',
+      tflitePath,
       onProgress: (r, t) => onProgress?.call('downloading_model', r, t),
     );
 
-    // 3 — download labels
+    // 3 — download labels (gracefully skip if server has no class_names -> 404)
     final labelsPath = '$modelDir/labels.txt';
     await downloadModelLabels(token, modelId, labelsPath);
 
     return tflitePath;
   }
 
-  /// Dispose client
+  /// Dispose client.
   void dispose() {
     _client.close();
   }

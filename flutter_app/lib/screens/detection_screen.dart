@@ -1,126 +1,182 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter/material.dart';
+
 import 'package:camera/camera.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
 import '../services/yolo_service.dart';
+import '../widgets/detection_overlay.dart';
 
 class DetectionScreen extends StatefulWidget {
-  const DetectionScreen({super.key});
+  final VoidCallback? onOpenModelsTab;
+
+  const DetectionScreen({super.key, this.onOpenModelsTab});
 
   @override
   State<DetectionScreen> createState() => DetectionScreenState();
 }
 
-class DetectionScreenState extends State<DetectionScreen> {
+class DetectionScreenState extends State<DetectionScreen>
+    with WidgetsBindingObserver {
   CameraController? _cameraController;
   List<CameraDescription>? _cameras;
   bool _isInitialized = false;
   bool _isDetecting = false;
+  bool _isTabVisible = false;
+  bool _permissionPermanentlyDenied = false;
   String? _error;
 
-  // Detection state
+  // Detection state (synced with SettingsScreen SharedPreferences keys)
   List<DetectionResult> _detections = [];
-  double _confidenceThreshold = 0.25;
+  double _confidenceThreshold = 0.5;
+  bool _highQualityCamera = true;
   int _fps = 0;
   DateTime? _lastFrameTime;
 
   // YOLO service
   YoloService? _yoloService;
   String? _activeModelPath;
+  String? _activeModelName;
   bool _streaming = false;
 
   @override
   void initState() {
     super.initState();
-    // Don't auto-start: IndexedStack builds this tab at launch even while it's
-    // offstage. The camera + inference start when the Detect tab is entered
-    // (AppShell calls resumeDetection), so they never run in the background.
+    WidgetsBinding.instance.addObserver(this);
   }
 
-  /// Re-check the active model and (re)initialize. Called when the Detect
-  /// tab becomes visible — the nav shell keeps this screen alive, so a model
-  /// activated after first launch wouldn't otherwise be picked up.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      pauseDetection();
+    } else if (state == AppLifecycleState.resumed && _isTabVisible) {
+      resumeDetection();
+    }
+  }
+
   /// Resolve the active model's file path from the CURRENT app container.
-  /// We store the model ID (stable) and rebuild the path each time — an
-  /// absolute path saved in prefs breaks after reinstall because iOS changes
-  /// the container UUID.
   Future<String?> _resolveActiveModelPath() async {
     final prefs = await SharedPreferences.getInstance();
     final id = prefs.getString('active_model_id');
-    if (id != null) {
+    _activeModelName = prefs.getString('active_model_name');
+    if (id != null && id.isNotEmpty) {
       final dir = await getApplicationDocumentsDirectory();
       return '${dir.path}/models/$id/model.tflite';
     }
-    // Legacy fallback: absolute path stored by older builds.
     return prefs.getString('active_model_path');
   }
 
-  Future<void> reloadActiveModel() async {
-    final path = await _resolveActiveModelPath();
-    // Already running with the current model — nothing to do.
-    if (_isInitialized && path == _activeModelPath) return;
+  Future<void> _loadDetectionPreferences() async {
+    final prefs = await SharedPreferences.getInstance();
+    final conf = prefs.getDouble('confidenceThreshold') ?? 0.5;
+    final hq = prefs.getBool('highQualityCamera') ?? true;
+    _confidenceThreshold = conf.clamp(0.1, 0.95);
+    _highQualityCamera = hq;
+  }
 
+  Future<void> reloadActiveModel() async {
+    await _loadDetectionPreferences();
+    final path = await _resolveActiveModelPath();
+    final targetPreset =
+        _highQualityCamera ? ResolutionPreset.high : ResolutionPreset.medium;
+
+    final presetChanged = _cameraController != null &&
+        _cameraController!.resolutionPreset != targetPreset;
+
+    if (_isInitialized && path == _activeModelPath && !presetChanged) {
+      _startStream();
+      return;
+    }
+
+    await _teardownCameraAndModel();
+
+    if (mounted) {
+      setState(() {
+        _isInitialized = false;
+        _error = null;
+        _permissionPermanentlyDenied = false;
+      });
+    }
+    await _initializeCamera(resolvedPath: path);
+  }
+
+  Future<void> _teardownCameraAndModel() async {
+    if (_streaming && _cameraController != null) {
+      try {
+        await _cameraController!.stopImageStream();
+      } catch (_) {}
+    }
     _streaming = false;
     await _cameraController?.dispose();
     _cameraController = null;
     _yoloService?.dispose();
     _yoloService = null;
-    if (mounted) {
-      setState(() {
-        _isInitialized = false;
-        _error = null;
-      });
-    }
-    await _initializeCamera();
   }
 
-  Future<void> _initializeCamera() async {
+  Future<void> _initializeCamera({String? resolvedPath}) async {
     try {
-      // Get available cameras
-      _cameras = await availableCameras();
-
-      if (_cameras == null || _cameras!.isEmpty) {
+      // Request runtime camera permission via permission_handler.
+      final permissionStatus = await Permission.camera.request();
+      if (!permissionStatus.isGranted) {
+        if (!mounted) return;
         setState(() {
-          _error = 'No cameras found';
+          _permissionPermanentlyDenied = permissionStatus.isPermanentlyDenied;
+          _error = permissionStatus.isPermanentlyDenied
+              ? 'Camera permission is permanently denied. Enable it in system settings to run live detection.'
+              : 'Camera permission is required for live object detection.';
         });
         return;
       }
 
-      // Resolve active model from the current container (reinstall-safe).
-      _activeModelPath = await _resolveActiveModelPath();
+      _cameras = await availableCameras();
+      if (_cameras == null || _cameras!.isEmpty) {
+        if (!mounted) return;
+        setState(() {
+          _error = 'No cameras found on this device.';
+        });
+        return;
+      }
 
+      _activeModelPath = resolvedPath ?? await _resolveActiveModelPath();
       final exists =
           _activeModelPath != null && File(_activeModelPath!).existsSync();
       if (!exists) {
+        if (!mounted) return;
         setState(() {
           _error = 'No active model available.\n'
-              'In the Models tab: Download the model, then tap "Set Active".\n'
-              'A re-download is needed after reinstalling the app.';
+              'Open the Models tab, download a model, and tap "Set Active".';
         });
         return;
       }
 
-      // Initialize YOLO service
       _yoloService = YoloService();
       await _yoloService!.loadModel(_activeModelPath!);
 
-      // Initialize camera controller
+      final preset =
+          _highQualityCamera ? ResolutionPreset.high : ResolutionPreset.medium;
       _cameraController = CameraController(
         _cameras![0],
-        ResolutionPreset.high,
+        preset,
         enableAudio: false,
       );
 
       await _cameraController!.initialize();
+      if (!mounted) {
+        await _teardownCameraAndModel();
+        return;
+      }
 
       _startStream();
-
       setState(() {
         _isInitialized = true;
+        _error = null;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _error = 'Camera initialization failed: $e';
       });
@@ -128,9 +184,13 @@ class DetectionScreenState extends State<DetectionScreen> {
   }
 
   void _startStream() {
-    if (_streaming || _cameraController == null) return;
+    if (_streaming ||
+        _cameraController == null ||
+        !_cameraController!.value.isInitialized) {
+      return;
+    }
     _cameraController!.startImageStream((CameraImage image) {
-      if (!_isDetecting) {
+      if (!_isDetecting && _yoloService != null) {
         _isDetecting = true;
         _runDetection(image);
       }
@@ -138,10 +198,9 @@ class DetectionScreenState extends State<DetectionScreen> {
     _streaming = true;
   }
 
-  /// Stop the camera stream + inference. Called when the Detect tab is not
-  /// visible so the camera + per-frame inference don't keep blocking the UI
-  /// thread app-wide (the nav shell keeps this screen alive).
+  /// Pause camera stream + inference when the Detect tab is offstage or app is backgrounded.
   Future<void> pauseDetection() async {
+    _isTabVisible = false;
     if (!_streaming || _cameraController == null) return;
     try {
       await _cameraController!.stopImageStream();
@@ -149,37 +208,36 @@ class DetectionScreenState extends State<DetectionScreen> {
     _streaming = false;
   }
 
-  /// Resume when returning to the Detect tab — restart the stream if the
-  /// camera/model are still live, otherwise do a full (re)load.
+  /// Resume when entering the Detect tab — always checks if the active model
+  /// or camera/confidence settings changed while away.
   Future<void> resumeDetection() async {
-    if (_isInitialized && _cameraController != null && _yoloService != null) {
-      _startStream();
-    } else {
-      await reloadActiveModel();
-    }
+    _isTabVisible = true;
+    await reloadActiveModel();
   }
 
   Future<void> _runDetection(CameraImage image) async {
     try {
-      // Calculate FPS
+      final yolo = _yoloService;
+      if (yolo == null || !yolo.isInitialized) return;
+
       final now = DateTime.now();
+      int? newFps;
       if (_lastFrameTime != null) {
         final elapsed = now.difference(_lastFrameTime!).inMilliseconds;
         if (elapsed > 0) {
-          setState(() {
-            _fps = (1000 / elapsed).round();
-          });
+          newFps = (1000 / elapsed).round();
         }
       }
       _lastFrameTime = now;
 
-      // Run YOLO inference
-      final results = await _yoloService!.detectObjects(
+      final results = await yolo.detectObjects(
         image,
         confidenceThreshold: _confidenceThreshold,
       );
 
+      if (!mounted) return;
       setState(() {
+        if (newFps != null) _fps = newFps;
         _detections = results;
       });
     } catch (e) {
@@ -189,8 +247,15 @@ class DetectionScreenState extends State<DetectionScreen> {
     }
   }
 
+  Future<void> _updateConfidenceThreshold(double value) async {
+    setState(() => _confidenceThreshold = value);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('confidenceThreshold', value);
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _cameraController?.dispose();
     _yoloService?.dispose();
     super.dispose();
@@ -203,7 +268,8 @@ class DetectionScreenState extends State<DetectionScreen> {
         title: const Text('Live Detection'),
         actions: [
           IconButton(
-            icon: const Icon(Icons.settings),
+            icon: const Icon(Icons.tune),
+            tooltip: 'Detection Info',
             onPressed: _showSettings,
           ),
         ],
@@ -211,37 +277,52 @@ class DetectionScreenState extends State<DetectionScreen> {
       body: _error != null
           ? _buildError()
           : !_isInitialized
-              ? const Center(child: CircularProgressIndicator())
+              ? (_isTabVisible
+                  ? const Center(child: CircularProgressIndicator())
+                  : const SizedBox.shrink())
               : _buildDetectionView(),
     );
   }
 
   Widget _buildError() {
+    final scheme = Theme.of(context).colorScheme;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Icon(Icons.error_outline, size: 64, color: Colors.red),
+            Icon(Icons.error_outline, size: 64, color: scheme.error),
             const SizedBox(height: 16),
             Text(
               _error!,
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 16),
+              style: Theme.of(context).textTheme.bodyLarge,
             ),
             const SizedBox(height: 24),
-            FilledButton.icon(
-              onPressed: reloadActiveModel,
-              icon: const Icon(Icons.refresh),
-              label: const Text('Retry'),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Download a model in the Models tab and tap "Set Active", '
-              'then return here.',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 13, color: Colors.grey),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                if (_permissionPermanentlyDenied)
+                  FilledButton.icon(
+                    onPressed: openAppSettings,
+                    icon: const Icon(Icons.settings),
+                    label: const Text('Open App Settings'),
+                  ),
+                FilledButton.icon(
+                  onPressed: reloadActiveModel,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Retry'),
+                ),
+                if (widget.onOpenModelsTab != null)
+                  OutlinedButton.icon(
+                    onPressed: widget.onOpenModelsTab,
+                    icon: const Icon(Icons.dataset),
+                    label: const Text('Open Models'),
+                  ),
+              ],
             ),
           ],
         ),
@@ -250,42 +331,39 @@ class DetectionScreenState extends State<DetectionScreen> {
   }
 
   Widget _buildDetectionView() {
+    final scheme = Theme.of(context).colorScheme;
+    final previewSize = _cameraController!.value.previewSize ?? const Size(640, 480);
+
     return Column(
       children: [
-        // Camera preview with bounding boxes
         Expanded(
           child: Stack(
             children: [
-              // Camera preview
               Center(
                 child: AspectRatio(
                   aspectRatio: _cameraController!.value.aspectRatio,
                   child: CameraPreview(_cameraController!),
                 ),
               ),
-              // Bounding boxes overlay
               Center(
                 child: AspectRatio(
                   aspectRatio: _cameraController!.value.aspectRatio,
-                  child: CustomPaint(
-                    painter: BoundingBoxPainter(
-                      detections: _detections,
-                      imageSize: Size(
-                        _cameraController!.value.previewSize!.height,
-                        _cameraController!.value.previewSize!.width,
-                      ),
-                    ),
+                  child: DetectionOverlay(
+                    detections: _detections,
+                    previewSize: Size(previewSize.height, previewSize.width),
                   ),
                 ),
               ),
-              // FPS counter
               Positioned(
                 top: 16,
                 right: 16,
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
                   decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(0.7),
+                    color: Colors.black.withValues(alpha: 0.7),
                     borderRadius: BorderRadius.circular(20),
                   ),
                   child: Text(
@@ -297,14 +375,16 @@ class DetectionScreenState extends State<DetectionScreen> {
                   ),
                 ),
               ),
-              // Detection count
               Positioned(
                 top: 16,
                 left: 16,
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
                   decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(0.7),
+                    color: Colors.black.withValues(alpha: 0.7),
                     borderRadius: BorderRadius.circular(20),
                   ),
                   child: Text(
@@ -319,14 +399,13 @@ class DetectionScreenState extends State<DetectionScreen> {
             ],
           ),
         ),
-        // Controls
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: Colors.grey[100],
+            color: scheme.surfaceContainerLow,
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withOpacity(0.1),
+                color: Colors.black.withValues(alpha: 0.1),
                 blurRadius: 8,
                 offset: const Offset(0, -2),
               ),
@@ -347,18 +426,13 @@ class DetectionScreenState extends State<DetectionScreen> {
                     child: Slider(
                       value: _confidenceThreshold,
                       min: 0.1,
-                      max: 0.9,
-                      divisions: 8,
-                      onChanged: (value) {
-                        setState(() {
-                          _confidenceThreshold = value;
-                        });
-                      },
+                      max: 0.95,
+                      divisions: 17,
+                      onChanged: _updateConfidenceThreshold,
                     ),
                   ),
                 ],
               ),
-              // Detection list
               if (_detections.isNotEmpty) ...[
                 const Divider(),
                 const Text(
@@ -367,7 +441,7 @@ class DetectionScreenState extends State<DetectionScreen> {
                 ),
                 const SizedBox(height: 8),
                 SizedBox(
-                  height: 80,
+                  height: 76,
                   child: ListView.builder(
                     scrollDirection: Axis.horizontal,
                     itemCount: _detections.length,
@@ -376,21 +450,23 @@ class DetectionScreenState extends State<DetectionScreen> {
                       return Card(
                         margin: const EdgeInsets.only(right: 8),
                         child: Padding(
-                          padding: const EdgeInsets.all(8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
                               Text(
                                 detection.label,
-                                style: const TextStyle(fontWeight: FontWeight.bold),
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                ),
                               ),
                               Text(
                                 '${(detection.confidence * 100).toInt()}%',
-                                style: TextStyle(
-                                  color: Colors.grey[600],
-                                  fontSize: 12,
-                                ),
+                                style: Theme.of(context).textTheme.bodySmall,
                               ),
                             ],
                           ),
@@ -408,108 +484,42 @@ class DetectionScreenState extends State<DetectionScreen> {
   }
 
   void _showSettings() {
+    final modelDisplay = _activeModelName ??
+        _activeModelPath?.split(Platform.pathSeparator).last ??
+        'None';
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Detection Settings'),
+      builder: (ctx) => AlertDialog(
+        title: const Text('Detection Info'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
               leading: const Icon(Icons.model_training),
               title: const Text('Active Model'),
-              subtitle: Text(_activeModelPath?.split(Platform.pathSeparator).last ?? 'None'),
+              subtitle: Text(modelDisplay),
               trailing: const Icon(Icons.chevron_right),
               onTap: () {
-                Navigator.of(context).pop();
-                Navigator.of(context).pushNamed('/models');
+                Navigator.of(ctx).pop();
+                widget.onOpenModelsTab?.call();
               },
             ),
             ListTile(
-              leading: const Icon(Icons.info_outline),
-              title: const Text('Model Info'),
-              subtitle: Text('FPS: $_fps'),
+              leading: const Icon(Icons.speed),
+              title: const Text('Performance'),
+              subtitle: Text(
+                '$_fps FPS · ${_highQualityCamera ? "High" : "Medium"} camera',
+              ),
             ),
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('Close'),
           ),
         ],
       ),
     );
-  }
-}
-
-class BoundingBoxPainter extends CustomPainter {
-  final List<DetectionResult> detections;
-  final Size imageSize;
-
-  BoundingBoxPainter({
-    required this.detections,
-    required this.imageSize,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.0;
-
-    final textPainter = TextPainter(
-      textDirection: TextDirection.ltr,
-      textAlign: TextAlign.left,
-    );
-
-    for (var detection in detections) {
-      // Scale bounding box to screen size
-      final scaleX = size.width / imageSize.width;
-      final scaleY = size.height / imageSize.height;
-
-      final left = detection.bbox.left * scaleX;
-      final top = detection.bbox.top * scaleY;
-      final right = detection.bbox.right * scaleX;
-      final bottom = detection.bbox.bottom * scaleY;
-
-      final rect = Rect.fromLTRB(left, top, right, bottom);
-
-      // Draw bounding box
-      paint.color = detection.color;
-      canvas.drawRect(rect, paint);
-
-      // Draw label background
-      final labelText = '${detection.label} ${(detection.confidence * 100).toInt()}%';
-      textPainter.text = TextSpan(
-        text: labelText,
-        style: const TextStyle(
-          color: Colors.white,
-          fontSize: 14,
-          fontWeight: FontWeight.bold,
-        ),
-      );
-      textPainter.layout();
-
-      final labelRect = Rect.fromLTWH(
-        left,
-        top - textPainter.height - 4,
-        textPainter.width + 8,
-        textPainter.height + 4,
-      );
-
-      canvas.drawRect(
-        labelRect,
-        Paint()..color = detection.color,
-      );
-
-      // Draw label text
-      textPainter.paint(canvas, Offset(left + 4, top - textPainter.height - 2));
-    }
-  }
-
-  @override
-  bool shouldRepaint(BoundingBoxPainter oldDelegate) {
-    return oldDelegate.detections != detections;
   }
 }
