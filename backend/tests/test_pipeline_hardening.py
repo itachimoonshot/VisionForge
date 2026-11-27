@@ -70,6 +70,52 @@ class TestMidExecutionCancellation:
         assert res.error_message == "Job cancelled"
         assert res.images_generated < 20
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group test")
+    def test_blender_runner_kills_wrapper_grandchild_process_group(self, tmp_path):
+        """Mimics Homebrew's non-exec bash wrapper around Blender and ensures grandchild dies too."""
+        import os
+        import time
+
+        pid_file = tmp_path / "child.pid"
+        child_py = tmp_path / "child.py"
+        child_py.write_text(
+            "import os, pathlib, sys, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            "for i in range(1, 30):\n"
+            "    print(f'Rendering image {i}/30', flush=True)\n"
+            "    time.sleep(0.2)\n"
+        )
+        wrapper = tmp_path / "blender_wrapper.sh"
+        wrapper.write_text(
+            f"#!/bin/sh\n\"{sys.executable}\" \"{child_py}\"\n"
+        )
+        wrapper.chmod(0o755)
+
+        checks = {"count": 0}
+
+        def cancel_after_two():
+            checks["count"] += 1
+            return checks["count"] >= 2
+
+        runner = BlenderRunner(blender_path=str(wrapper), cancel_check=cancel_after_two)
+        res = runner._execute_blender([str(wrapper)], output_dir=str(tmp_path), num_renders=30)
+        assert res.success is False
+        assert res.error_message == "Job cancelled"
+        assert pid_file.exists()
+
+        child_pid = int(pid_file.read_text().strip())
+        # Give OS a tiny moment to reap the killed grandchild
+        deadline = time.time() + 2.0
+        alive = True
+        while time.time() < deadline:
+            try:
+                os.kill(child_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        assert alive is False, f"Wrapper grandchild PID {child_pid} was orphaned!"
+
     def test_yolo_trainer_stops_at_epoch_boundary_when_cancelled(self, tmp_path):
         src = tmp_path / "src"
         src.mkdir()

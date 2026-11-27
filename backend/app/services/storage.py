@@ -4,6 +4,7 @@ File storage service - Handle file uploads, validation, and storage.
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Optional, Tuple
 from uuid import UUID
@@ -280,12 +281,20 @@ class StorageService:
         cfg = get_settings()
         for base_dir in (cfg.DATASET_DIR, cfg.MODEL_DIR):
             target = Path(base_dir) / str(project_id)
-            try:
-                if target.exists():
-                    shutil.rmtree(target)
-                    logger.info(f"Project artifact directory deleted: {target}")
-            except Exception as e:
-                logger.error(f"Error deleting artifact directory {target}: {e}")
+            for attempt in range(3):
+                try:
+                    if target.exists():
+                        shutil.rmtree(target)
+                        logger.info(f"Project artifact directory deleted: {target}")
+                    break
+                except OSError as e:
+                    if attempt < 2:
+                        time.sleep(0.1)
+                        continue
+                    logger.error(f"Error deleting artifact directory {target}: {e}")
+                except Exception as e:
+                    logger.error(f"Error deleting artifact directory {target}: {e}")
+                    break
 
     def get_user_storage_used(self, user_id: UUID) -> int:
         """

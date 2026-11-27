@@ -3,6 +3,7 @@ Blender subprocess execution and management.
 """
 import json
 import os
+import signal
 import subprocess
 import re
 import logging
@@ -279,6 +280,44 @@ class BlenderRunner:
     # Private helpers
     # ──────────────────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _terminate_process_tree(process: subprocess.Popen, timeout: float = 5.0) -> None:
+        """Terminate a subprocess and its entire process group (handles wrapper scripts like Homebrew's blender)."""
+        if process.poll() is not None:
+            return
+        if os.name == "posix":
+            try:
+                pgid = os.getpgid(process.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=timeout)
+                return
+            except subprocess.TimeoutExpired:
+                try:
+                    pgid = os.getpgid(process.pid)
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                try:
+                    process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            try:
+                process.terminate()
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=timeout)
+
     def _execute_blender(
         self,
         cmd: list,
@@ -293,17 +332,21 @@ class BlenderRunner:
         logger.info(f"Blender cmd: {' '.join(cmd)}")
 
         try:
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                universal_newlines=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-            )
+            popen_kwargs: Dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+                "universal_newlines": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "env": env,
+            }
+            if os.name == "posix":
+                # Isolate Blender + any shell wrapper (e.g. Homebrew) into its own process group
+                popen_kwargs["start_new_session"] = True
+
+            process = subprocess.Popen(cmd, **popen_kwargs)
 
             output_lines   = []
             images_written = 0
@@ -314,13 +357,8 @@ class BlenderRunner:
                     logger.debug(f"Blender: {line.rstrip()}")
 
                     if self.cancel_check and self.cancel_check():
-                        logger.info("Render job cancelled; terminating Blender subprocess")
-                        process.terminate()
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait(timeout=5)
+                        logger.info("Render job cancelled; terminating Blender process group")
+                        self._terminate_process_tree(process)
                         return BlenderExecutionResult(
                             success=False,
                             output_dir=output_dir,
@@ -355,6 +393,9 @@ class BlenderRunner:
                         logger.info("Blender rendering completed")
 
                 return_code = process.wait()
+            except Exception:
+                self._terminate_process_tree(process)
+                raise
             finally:
                 if process.stdout is not None:
                     process.stdout.close()
